@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>BE6500 路由器管理面板</title>
+<link rel="stylesheet" href="style.css?v=__ASSET_VER__">
+<meta http-equiv="Cache-Control" content="no-cache, must-revalidate">
+<script src="qrcode.js?v=__ASSET_VER__" defer></script>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-dashboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></symbol>
+    <symbol id="i-traffic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 17 9 11 13 15 21 7"/><polyline points="15 7 21 7 21 13"/></symbol>
+    <symbol id="i-mwan3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h11l4-4"/><path d="M3 17h11l4 4"/><path d="M14 3l4 4-4 4"/><path d="M14 17l4 4-4 4" transform="translate(0 -8)"/></symbol>
+    <symbol id="i-vlan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></symbol>
+    <symbol id="i-wg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6l8-4z"/><circle cx="12" cy="12" r="2.5"/><path d="M12 14.5v3"/></symbol>
+    <symbol id="i-ddns" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a5 5 0 1 1 1-9.9 6 6 0 0 1 11.6 1.4A4 4 0 0 1 18 18H7z"/></symbol>
+    <symbol id="i-crash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19c-1-2 1-6 4-9l5-5 4 4-5 5c-3 3-7 5-9 4z"/><circle cx="14.5" cy="9.5" r="1.5"/><path d="M6 14l4 4"/></symbol>
+    <symbol id="i-mihub" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5z"/><rect x="9" y="13" width="6" height="5" rx="1"/><path d="M12 10v3"/></symbol>
+    <symbol id="i-diag" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-5-5"/></symbol>
+    <symbol id="i-procs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="1.5"/><rect x="9" y="9" width="6" height="6"/><path d="M10 3v3M14 3v3M10 18v3M14 18v3M3 10h3M3 14h3M18 10h3M18 14h3"/></symbol>
+    <symbol id="i-ip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7"/><path d="M12 1v3M12 20v3M1 12h3M20 12h3"/></symbol>
+    <symbol id="i-wizard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.2 2.2M16.2 16.2l2.2 2.2M5.6 18.4l2.2-2.2M16.2 7.8l2.2-2.2"/></symbol>
+    <symbol id="i-sysinfo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18 9 9 0 1 1 0-18z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="11" rx="2"/><path d="M8 11V7a4 4 0 1 1 8 0v4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  </defs>
+</svg>
+
+<!-- 登录页 -->
+<section id="login-screen">
+  <div class="login-shell">
+    <div class="login-brand-panel">
+      <div class="login-brand-top">
+        <span class="brand-mark"><span class="dot"></span></span>
+        <span>
+          <strong>路由器管理</strong>
+          <small>BE6500 控制台</small>
+        </span>
+      </div>
+      <h1>家庭网络运维面板</h1>
+      <p>ShellCrash 全网页管理、小米中枢拆包省资源、双 WAN、WireGuard 集中控制。</p>
+      <div class="login-status-grid">
+        <span><strong>LAN</strong><small>本地访问</small></span>
+        <span><strong>Token</strong><small>会话鉴权</small></span>
+        <span><strong>Root</strong><small>密码继承</small></span>
+      </div>
+    </div>
+    <div class="login-box">
+      <h1><svg class="i-lg"><use href="#i-lock"/></svg> 登录控制台</h1>
+      <p class="subtitle">使用系统 root / 后台密码登录</p>
+      <form id="login-form" onsubmit="event.preventDefault(); doLogin();">
+        <div class="pw-wrap">
+          <input type="password" id="login-pw" placeholder="密码" autocomplete="current-password" autofocus required>
+          <button type="button" class="pw-toggle" onclick="togglePw()" tabindex="-1" title="显示/隐藏"><svg class="i-md"><use href="#i-eye"/></svg></button>
+        </div>
+        <button type="submit" id="login-btn">登录</button>
+      </form>
+      <div id="login-err"></div>
+      <div class="login-hint">密码继承自路由器系统，本面板从不存储</div>
+      <div class="copyright-note">© 2026 Elvin Li (@elvin-li) · 保留所有权利，禁止修改源码或衍生分发</div>
+    </div>
+  </div>
+</section>
+
+<!-- 主应用 -->
+<div class="app hidden" id="app">
+  <aside class="sidebar">
+    <div class="logo">
+      <span class="brand-mark"><span class="dot"></span></span>
+      <span class="brand-text">
+        <span>路由器管理</span>
+        <small>BE6500 控制台</small>
+      </span>
+    </div>
+    <nav class="nav" id="nav" aria-label="主导航">
+      <div class="nav-section">总览</div>
+      <a href="#dashboard" data-m="dashboard" class="active"><svg class="i"><use href="#i-dashboard"/></svg><span>仪表盘</span></a>
+      <a href="#traffic" data-m="traffic"><svg class="i"><use href="#i-traffic"/></svg><span>流量与设备</span></a>
+
+      <div class="nav-section">核心引擎</div>
+      <a href="#crash" data-m="crash"><svg class="i"><use href="#i-crash"/></svg><span>ShellCrash</span></a>
+      <a href="#mihub" data-m="mihub"><svg class="i"><use href="#i-mihub"/></svg><span>小米中枢拆包</span></a>
+
+      <div class="nav-section">网络</div>
+      <a href="#mwan3" data-m="mwan3"><svg class="i"><use href="#i-mwan3"/></svg><span>双 WAN 分流</span></a>
+      <a href="#network" data-m="network"><svg class="i"><use href="#i-vlan"/></svg><span>接口与无线</span></a>
+      <a href="#wg" data-m="wg"><svg class="i"><use href="#i-wg"/></svg><span>WireGuard</span></a>
+      <a href="#ddns" data-m="ddns"><svg class="i"><use href="#i-ddns"/></svg><span>DDNS</span></a>
+
+      <div class="nav-section">运维</div>
+      <a href="#ops" data-m="ops"><svg class="i"><use href="#i-diag"/></svg><span>诊断与监控</span></a>
+      <a href="#tuning" data-m="tuning"><svg class="i"><use href="#i-wizard"/></svg><span>优化与固化</span></a>
+      <a href="#sysinfo" data-m="sysinfo"><svg class="i"><use href="#i-sysinfo"/></svg><span>系统信息</span></a>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <button class="ghost icon-only" onclick="cycleTheme()" id="theme-btn" title="切换亮暗（系统/暗/亮）"><svg class="i-md"><use href="#i-theme"/></svg></button>
+        <button onclick="doLogout()" style="flex:1"><svg class="i-md"><use href="#i-logout"/></svg> 退出登录</button>
+      </div>
+      <div class="copyright-note sidebar-copy">© 2026 Elvin Li (@elvin-li)<br>保留所有权利 · 禁止修改</div>
+    </div>
+  </aside>
+  <main class="main" aria-live="polite">
+    <div id="subtab-nav" class="sub-tabs hidden"></div>
+    <div id="content"><div class="loading"><span class="spinner"></span>加载中...</div></div>
+  </main>
+</div>
+
+<!-- Toast 通知容器 -->
+<div class="toasts" id="toasts"></div>
+
+<script src="app.js?v=__ASSET_VER__"></script>
+</body>
+</html>

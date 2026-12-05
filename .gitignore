@@ -1,0 +1,10 @@
+.DS_Store
+*.bak
+*.tmp
+node_modules/
+__pycache__/
+*.pyc
+/tmp/
+!dist/
+!dist/be6500-panel-arm64.tar.gz
+!dist/SHA256SUMS

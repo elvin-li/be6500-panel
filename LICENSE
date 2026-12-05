@@ -1,0 +1,70 @@
+Copyright (c) 2026 Elvin Li (@elvin-li)
+All Rights Reserved. / 保留所有权利。
+
+========================================================================
+PROPRIETARY SOFTWARE LICENSE — NO MODIFICATION PERMITTED
+专有软件许可协议 —— 禁止修改源码及衍生分发
+========================================================================
+
+[中文条款]
+
+1. 版权归属
+   本仓库及发布包中的所有源代码、脚本、前端资源、二进制构建产物及文档
+   （统称“本软件”）之全部知识产权与著作权均归 Elvin Li (@elvin-li) 所有。
+
+2. 允许的使用范围（仅限个人原样使用）
+   在严格遵守本协议全部条款的前提下，个人用户被授予一项非独占、不可转让、
+   不可再许可的有限许可：仅可下载本软件的未修改原始版本，并在个人自用的
+   路由器设备上安装与运行。
+
+3. 明确禁止的行为
+   未经版权人 Elvin Li (@elvin-li) 事先书面授权，严禁任何个人或组织从事以下行为：
+   (a) 修改、篡改、反编译、改编本软件的任何源代码、脚本、样式或前端页面；
+   (b) 基于本软件创建任何衍生作品、二次打包版本或魔改分支（Fork 后发布修改版）；
+   (c) 删除、隐藏、替换或修改本软件及界面中的任何版权声明、作者署名或本许可文件；
+   (d) 将本软件（无论是否修改）用于任何商业用途、收费代装、捆绑销售或商业服务；
+   (e) 以公开或私密方式重新分发本软件的修改版本。
+
+4. 第三方组件说明
+   - frontend/qrcode.js: qrcode-generator@1.4.4 (MIT License, Kazuhiko Arase)。
+   - backend/provider-sync 依赖 gopkg.in/yaml.v3 (MIT/Apache-2.0)。
+   - ShellCrash 如由用户通过面板或脚本自行拉取，其自身版权归原作者 juewuy 所有。
+
+5. 免责声明
+   本软件按“现状”（AS IS）提供，不附带任何明示或暗示的担保。使用本软件修改
+   路由器配置或系统服务所产生的风险由使用者自行承担。
+
+------------------------------------------------------------------------
+
+[English Terms]
+
+1. Ownership
+   All title, ownership rights, and intellectual property rights in and to this
+   software, source code, scripts, web assets, binaries, and documentation
+   ("the Software") remain exclusively with Elvin Li (@elvin-li).
+
+2. Limited Grant (Unmodified Personal Use Only)
+   Subject to strict compliance with these terms, you are granted a limited,
+   non-exclusive, non-transferable, non-sublicensable license solely to download
+   and run the Software in its exact, unmodified form on your own personal
+   router hardware for non-commercial personal use.
+
+3. Strict Prohibitions
+   Without prior express written permission from Elvin Li (@elvin-li), you may NOT:
+   (a) Modify, alter, adapt, patch, or create derivative works of any part of
+       the Software (including shell scripts, frontend HTML/CSS/JS, Go source,
+       or documentation);
+   (b) Redistribute, mirror, or publish any modified version of the Software;
+   (c) Remove, obscure, or alter any copyright notice, attribution, or this LICENSE;
+   (d) Use the Software, in whole or in part, for any commercial purpose, paid
+       installation service, or commercial product bundling.
+
+4. Third-Party Components
+   - frontend/qrcode.js: qrcode-generator@1.4.4 (MIT License).
+   - backend/provider-sync: uses gopkg.in/yaml.v3 (MIT/Apache-2.0).
+   - ShellCrash (if fetched on demand by the user) remains under its upstream license.
+
+5. Disclaimer
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR
+   OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.

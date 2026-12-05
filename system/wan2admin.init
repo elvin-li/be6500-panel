@@ -1,0 +1,51 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/wan2admin
+# Copyright (c) 2026 Elvin Li (@elvin-li) — All Rights Reserved. Modification prohibited. See LICENSE.
+# 路由器管理面板 - 独立 uhttpd 实例（默认 0.0.0.0:7777；若存在 nginx :7777 反代则自动绑定 127.0.0.1:17777）
+
+START=99
+STOP=10
+USE_PROCD=1
+
+DOCROOT=/data/usr/www
+
+resolve_listen() {
+    if [ -f /etc/nginx/conf.d/7777.conf ] && pidof nginx >/dev/null 2>&1; then
+        echo "127.0.0.1:17777"
+    else
+        echo "0.0.0.0:7777"
+    fi
+}
+
+start_service() {
+    [ ! -d "$DOCROOT" ] && return 1
+    local listen
+    listen=$(resolve_listen)
+    procd_open_instance wan2admin
+    procd_set_param command /usr/sbin/uhttpd \
+        -f \
+        -p "$listen" \
+        -h "$DOCROOT" \
+        -I index.html \
+        -A 60 \
+        -T 30 \
+        -n 10 \
+        -N 50 \
+        -k 30 \
+        -i .sh=/bin/sh
+    procd_set_param respawn 3600 5 5
+    procd_set_param stderr 1
+    procd_set_param stdout 1
+    procd_close_instance
+}
+
+stop_service() {
+    pkill -f "uhttpd.*0\.0\.0\.0:7777" 2>/dev/null
+    pkill -f "uhttpd.*127\.0\.0\.1:17777" 2>/dev/null
+}
+
+reload_service() {
+    stop
+    sleep 1
+    start
+}
