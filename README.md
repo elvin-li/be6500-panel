@@ -10,6 +10,40 @@
 
 ---
 
+## 🖼️ 界面预览（已脱敏）
+
+| 仪表盘总览 | ShellCrash 全网页控制台 |
+|---|---|
+| ![仪表盘](docs/screenshots/01-dashboard.png) | ![ShellCrash概览](docs/screenshots/02-shellcrash.png) |
+| **ShellCrash 分流与防火墙** | **小米中枢网关 runc 拆包** |
+| ![ShellCrash防火墙](docs/screenshots/03-shellcrash-fw.png) | ![小米中枢拆包](docs/screenshots/04-mihub-runc.png) |
+
+---
+
+## 🔓 前置步骤：BE6500 开启 SSH / 获取 root 权限
+
+如果您的 BE6500 / BE6500Pro 尚未解锁 SSH，可任选以下方式开启后再执行一键安装（安装脚本会自动附带 **SSH 永久固化**）：
+
+### 方式 A：使用 `xmir-patcher`（推荐，兼容最新固件）
+1. 电脑下载开源工具 `xmir-patcher` 并运行；
+2. 输入路由器 IP（默认 `192.168.31.1`）与后台管理密码；
+3. 按菜单一键解锁 SSH 并获取 `root` 登录权限。
+
+### 方式 B：浏览器获取 `stok` + 命令注入（经典方式）
+1. 浏览器登录 `http://192.168.31.1`，复制地址栏中 `;stok=` 与 `/web` 之间的字符串记为 `<STOK>`；
+2. 电脑终端依次执行以下 4 条命令开启临时 SSH：
+   ```sh
+   curl -X POST "http://192.168.31.1/cgi-bin/luci/;stok=<STOK>/api/misystem/arn_switch" -d "open=1&model=1&level=%0Anvram%20set%20ssh_en%3D1%0A"
+   curl -X POST "http://192.168.31.1/cgi-bin/luci/;stok=<STOK>/api/misystem/arn_switch" -d "open=1&model=1&level=%0Anvram%20commit%0A"
+   curl -X POST "http://192.168.31.1/cgi-bin/luci/;stok=<STOK>/api/misystem/arn_switch" -d "open=1&model=1&level=%0Ased%20-i%20's%2Fchannel%3D.*%2Fchannel%3D%22debug%22%2Fg'%20%2Fetc%2Finit.d%2Fdropbear%0A"
+   curl -X POST "http://192.168.31.1/cgi-bin/luci/;stok=<STOK>/api/misystem/arn_switch" -d "open=1&model=1&level=%0A%2Fetc%2Finit.d%2Fdropbear%20start%0A"
+   ```
+3. 打开 [https://miwifi.dev/ssh](https://miwifi.dev/ssh) 输入路由器底部 **SN 码** 算出 `root` 密码，使用 `ssh root@192.168.31.1` 登录。
+
+> **自动 SSH 永久固化**：执行下方 `install.sh` 时会自动部署 `/data/auto_ssh/ssh_persist.sh`（写入 `ssh_en=1` / `telnet_en=1` / `uart_en=1` / `boot_wait=on`、放行 dropbear 并注册防火墙自启，**绝不修改您的 root 密码**；如需跳过可传 `PERSIST_SSH=0`）。
+
+---
+
 ## 🚀 SSH 一键安装
 
 SSH 登录到小米 BE6500 路由器后，执行以下命令即可完成安装：

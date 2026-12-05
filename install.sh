@@ -15,6 +15,7 @@ PANEL_VERSION="${PANEL_VERSION:-v1.0.0}"
 GH_PROXY="${GH_PROXY:-}"
 WITH_SHELLCRASH="${WITH_SHELLCRASH:-auto}"
 SHELLCRASH_SOURCE="${SHELLCRASH_SOURCE:-jsdelivr}"
+PERSIST_SSH="${PERSIST_SSH:-1}"
 
 echo "============================================================"
 echo "  BE6500 Unified Panel (:7777) Installer"
@@ -90,6 +91,49 @@ done
 echo "[3/4] 注册持久化自启与看门狗，启动 :7777 面板..."
 rm -f /data/usr/wan2admin_persist.off
 /data/wan2admin_init.sh install >/tmp/wan2admin_install.log 2>&1 || true
+
+# 集成 BE6500 SSH 永久固化（nvram + dropbear + firewall include + auto_start，绝不改 root 密码）
+if [ "$PERSIST_SSH" = "1" ]; then
+    mkdir -p /data/auto_ssh
+    cat > /data/auto_ssh/ssh_persist.sh.tmp.$$ <<'SSHEOF'
+#!/bin/sh
+# BE6500 SSH 永久固化脚本（开机 / 防火墙重载自动执行，不修改系统密码）
+_need_commit=0
+for _kv in "ssh_en=1" "telnet_en=1" "uart_en=1" "boot_wait=on"; do
+    _k=${_kv%%=*}; _v=${_kv#*=}
+    if [ "$(nvram get "$_k" 2>/dev/null || true)" != "$_v" ]; then
+        nvram set "${_k}=${_v}" >/dev/null 2>&1 && _need_commit=1
+    fi
+done
+[ "$_need_commit" = "1" ] && nvram commit >/dev/null 2>&1 || true
+
+if [ -f /etc/init.d/dropbear ]; then
+    if grep -q 'channel=' /etc/init.d/dropbear 2>/dev/null && ! grep -q 'channel="debug"' /etc/init.d/dropbear 2>/dev/null; then
+        sed -i 's/channel=.*/channel="debug"/g' /etc/init.d/dropbear 2>/dev/null || true
+    fi
+    /etc/init.d/dropbear enable >/dev/null 2>&1 || true
+    pidof dropbear >/dev/null 2>&1 || /etc/init.d/dropbear start >/dev/null 2>&1 || true
+fi
+SSHEOF
+    chmod 755 /data/auto_ssh/ssh_persist.sh.tmp.$$
+    mv -f /data/auto_ssh/ssh_persist.sh.tmp.$$ /data/auto_ssh/ssh_persist.sh
+    /data/auto_ssh/ssh_persist.sh || true
+
+    if [ "$(uci -q get firewall.auto_ssh_persist.path 2>/dev/null)" != "/data/auto_ssh/ssh_persist.sh" ]; then
+        uci set firewall.auto_ssh_persist=include
+        uci set firewall.auto_ssh_persist.type='script'
+        uci set firewall.auto_ssh_persist.path='/data/auto_ssh/ssh_persist.sh'
+        uci set firewall.auto_ssh_persist.enabled='1'
+        uci commit firewall >/dev/null 2>&1 || true
+    fi
+    [ -f /data/auto_start.sh ] || echo "#用于自定义需要开机启动的功能或者命令，会在开机后自动运行" > /data/auto_start.sh
+    if ! grep -q "ssh_persist\.sh" /data/auto_start.sh 2>/dev/null; then
+        [ -s /data/auto_start.sh ] && [ -n "$(tail -c 1 /data/auto_start.sh 2>/dev/null)" ] && echo >> /data/auto_start.sh
+        echo "/data/auto_ssh/ssh_persist.sh >/dev/null 2>&1 & # ssh_persist" >> /data/auto_start.sh
+        chmod +x /data/auto_start.sh 2>/dev/null || true
+    fi
+    echo "  ✓ 已启用 SSH 永久固化（/data/auto_ssh/ssh_persist.sh，不修改原 root 密码）"
+fi
 
 # 可选：自动检测或安装 ShellCrash
 SC_DIR=""
