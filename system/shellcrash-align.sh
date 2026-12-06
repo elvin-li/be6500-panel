@@ -25,10 +25,10 @@ saved=$s/configs/web_save
 core_bin=/tmp/ShellCrash/CrashCore
 [ -x "$core_bin" ] || core_bin="$s/CrashCore"
 
-path_for() {
+set_path() {
     case "$1" in
-        base) echo "$base";; runtime) echo "$runtime";;
-        overlay) echo "$overlay";; saved) echo "$saved";;
+        base) path="$base";; runtime) path="$runtime";;
+        overlay) path="$overlay";; saved) path="$saved";;
     esac
 }
 
@@ -49,7 +49,7 @@ cleanup() {
     set +e
     if [ "$status" -ne 0 ]; then
         for name in $installed; do
-            path=$(path_for "$name")
+            set_path "$name"
             if [ -f "$work/$name.absent" ]; then rm -f "$path"
             else install_copy "$work/$name" "$path" || echo "恢复 $name 失败"; fi
         done
@@ -58,7 +58,7 @@ cleanup() {
         fi
         echo "同步失败，查看上方出错步骤。"
     fi
-    for name in base runtime overlay saved; do rm -f "$(path_for "$name").sync.$$"; done
+    rm -f "$base.sync.$$" "$runtime.sync.$$" "$overlay.sync.$$" "$saved.sync.$$"
     rm -rf "$work"
     exit "$status"
 }
@@ -72,7 +72,7 @@ snapshot_core() {
 
 cp "$s/configs/providers.cfg" "$work/catalog"
 for name in base runtime overlay saved; do
-    path=$(path_for "$name")
+    set_path "$name"
     if [ -f "$path" ]; then cp "$path" "$work/$name"
     else
         case "$name" in base|runtime) echo "找不到配置 $name"; exit 1;; esac
@@ -93,12 +93,13 @@ fi
     { echo "内核校验未通过，保留原配置"; exit 1; }
 cmp -s "$s/configs/providers.cfg" "$work/catalog" || { echo "订阅刚刚被改动，请重试"; exit 1; }
 for name in base runtime overlay saved; do
-    path=$(path_for "$name")
+    set_path "$name"
     if [ -f "$work/$name.absent" ]; then [ ! -e "$path" ] || exit 1
     else cmp -s "$work/$name" "$path" || { echo "配置 $name 在校验期间发生变化，请重试"; exit 1; }; fi
 done
 for name in $changed; do
-    install_copy "$work/next-$name" "$(path_for "$name")" || { echo "写入 $name 失败"; exit 1; }
+    set_path "$name"
+    install_copy "$work/next-$name" "$path" || { echo "写入 $name 失败"; exit 1; }
     installed="$name $installed"
 done
 reload_attempted=1

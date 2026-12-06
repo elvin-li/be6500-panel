@@ -3,7 +3,7 @@
 // Modification, derivative works, and commercial use are prohibited. See LICENSE.
 //
 // 路由器管理面板 - 前端逻辑
-// 关键修复：用 URLSearchParams 替代 FormData（后端 awk 解析 multipart 不可靠）
+// 表单提交使用 URLSearchParams（urlencoded），便于后端 awk 直接解析
 // ============================================================
 
 'use strict';
@@ -12,13 +12,9 @@ const API = '/cgi-bin/api.sh';
 const $ = (sel, p = document) => p.querySelector(sel);
 const $$ = (sel, p = document) => [...p.querySelectorAll(sel)];
 
-// R311: 传输层成败计数 — 供 Poller 判定「本轮是否全部失败」做退避。只计 api() 自己
-// 能看见的传输级结果：fetch 抛错/超时、HTTP 非 2xx、响应空或非 JSON 记失败；
-// 拿到可解析 JSON 记成功（业务层 ok:false 仍算路由器活着）。轮询函数多半自己吞掉
-// 异常（updateDashRate / trafficLoad），Poller 单看返回的 Promise 看不出路由器已挂。
-// 计数归属到启动本轮的 Poller，不能让并发的手动请求假装本轮成功。
-// pending = 本轮还在飞的请求数：fn 内 Promise.all 遇首个失败就提前 reject/返回，
-// 其余请求还没回来，此时判「全部失败」会把活着的路由器误判挂了，须等它们落地再判。
+// 传输层成败计数：供 Poller 判定本轮是否全部失败并触发退避。
+// 仅统计传输级结果（网络错/超时/非 2xx/非 JSON/空响应记 fail，可解析 JSON 记 ok）；
+// pending 追踪同轮并发在飞请求，全部落地后再判定，避免 Promise.all 首败提前误判。
 let _apiPollScope = null;
 function apiPollNote(ok, scope) {
   if (!scope) return;
@@ -26,13 +22,10 @@ function apiPollNote(ok, scope) {
   if (--scope.pending === 0 && scope.onIdle) scope.onIdle();
 }
 
-// ============ API 调用（核心：urlencoded body）============
-// R106: opts.timeoutMs — 已知慢端点（traceroute 最长 ~45s、quality ping count 秒级、
-// mwan3 restart）按各自真实耗时放宽；默认仍 15s。原来一刀切 15s 时，
-// traceroute 打不通的目标 / quality count≥15 / 多 peer ping 必然中途 abort。
+// ============ API 调用（urlencoded body）============
+// opts.timeoutMs 允许慢端点（如 traceroute / quality ping / mwan3 restart）按耗时放宽，默认 15s。
 async function api(action, params = {}, opts = {}) {
-  // api() 同步执行到首个 await，故能安全捕获 Poller 本轮创建的请求；后续完成时
-  // 仍持有同一 scope，不会混入其它 poller 或手动操作。
+  // 同步执行至首个 await，确保捕获启动本轮的 Poller scope。
   const pollScope = _apiPollScope;
   const body = new URLSearchParams();
   body.append('action', action);
@@ -55,7 +48,7 @@ async function api(action, params = {}, opts = {}) {
   }
   clearTimeout(timer);
   if (!r.ok) { apiPollNote(false, pollScope); throw new Error('HTTP ' + r.status); }
-  // 先读文本再 JSON.parse，避免 r.json() 失败后 body 已消费，错误信息只剩空白。
+  // 先读文本再 JSON.parse，确保非 JSON 响应仍可保留原文片段提示。
   let txt;
   try { txt = await r.text(); } catch (e) { apiPollNote(false, pollScope); throw e; }
   let j;
@@ -77,15 +70,8 @@ async function api(action, params = {}, opts = {}) {
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-// R105: 剪贴板复制 — 面板走 LAN HTTP（非安全上下文），navigator.clipboard 是
-// undefined，原来三个复制按钮点了同步抛 TypeError、纯无声失败。
-// 降级 textarea + execCommand（HTTP 下仍可用），返回是否成功。
-// R156: 降级路径补 Safari/iOS 兼容四件套（clipboard.js 同款配方，vueuse#5179 /
-// gh-aw#2339 同修）：iOS Safari 的 textarea.select() 不建立选区（必须
-// setSelectionRange），Safari ≤15.6 要求 readonly 才允许 select+execCommand
-// 成功，readonly 同时抑制 iOS 弹软键盘，12pt 防 iOS 聚焦自动缩放页面。
-// 面板在 LAN HTTP 下 iPhone 是核心场景（复制 Shadowrocket URL / WG conf），
-// 原实现在 iOS Safari 上 execCommand 因无选区恒返 false →「复制失败」。
+// 剪贴板复制：安全上下文优先使用 Clipboard API，LAN HTTP 等受限环境降级到只读 textarea + execCommand，
+// 并设置 readonly / setSelectionRange / 12pt 字号以兼容 iOS/iPadOS Safari（建选区且避免缩放或弹键盘）。
 async function copyText(txt) {
   if (navigator.clipboard && window.isSecureContext) {
     try { await navigator.clipboard.writeText(txt); return true; } catch { /* 降级 */ }
@@ -102,6 +88,21 @@ async function copyText(txt) {
   try { ok = document.execCommand('copy'); } catch { /* ok 保持 false */ }
   ta.remove();
   return ok;
+}
+
+function copyWithToast(txt, okMsg = '✓ 已复制') {
+  return copyText(txt).then(ok => toast(ok ? okMsg : '复制失败（浏览器限制）', ok ? 'ok' : 'err'));
+}
+
+function loadingHtml(text = '加载中...') {
+  return `<div class="loading"><span class="spinner"></span>${escapeHtml(text)}</div>`;
+}
+
+// innerHTML 无变化短路：相同内容不重写入，避免定时刷新引起闪烁与重排
+function setHTMLIfChanged(el, html) {
+  if (!el || el._lastHTML === html) return;
+  el._lastHTML = html;
+  el.innerHTML = html;
 }
 
 // 全局错误处理
@@ -168,12 +169,12 @@ async function doLogin() {
 
 async function doLogout() {
   try { await api('logout'); } catch (e) {}
-  // 清除 sessionStorage + 敏感的内存数据（私钥、订阅 URL 等）
+  // 清除 sessionStorage 与内存中的敏感数据（私钥、订阅 URL 等）
   sessionStorage.removeItem('token');
   sessionStorage.removeItem('rdns_cache');
-  try { delete window._lastAddedPeer; } catch { window._lastAddedPeer = null; }
-  try { delete window._lastBatchPeers; } catch { window._lastBatchPeers = null; }
-  try { delete window._crashSubs; } catch { window._crashSubs = null; }
+  for (const k of ['_lastAddedPeer', '_lastBatchPeers', '_crashSubs', '_crashStatus', '_crashVer']) {
+    try { delete window[k]; } catch { window[k] = null; }
+  }
   location.reload();
 }
 
@@ -184,13 +185,7 @@ function enterApp() {
 }
 
 // ============ 模块系统 ============
-// R117 确定性 bug：模块名来自 location.hash（enterApp / hashchange 两处），
-// 普通对象字面量会命中 Object.prototype 继承属性 — 打开 #constructor /
-// #toString 时 MODULES[name] truthy 但 fn() 返回非 Promise，loadModule 里
-// fn().catch 同步抛 TypeError；#__proto__ / #hasOwnProperty 在 fn() 就抛。
-// 自动登录路径 enterApp 在 try 里，异常被 catch 吞掉并 removeItem('token')
-// —— 一条 #constructor 链接就让有效会话被静默注销、页面卡死在加载态。
-// 换 null 原型对象：继承名查不到 → 走干净的「模块未实现」分支。
+// 使用 null 原型对象，防止 location.hash 命中 Object.prototype 继承属性（如 #constructor / #toString）。
 const MODULES = Object.create(null);
 const MODULE_TITLES = Object.assign(Object.create(null), {
   dashboard: '仪表盘',
@@ -262,17 +257,50 @@ const LEGACY_TO_GROUP = Object.assign(Object.create(null), {
 const _activeSubTab = Object.create(null);
 
 // ---------- 全局轮询控制器 (Page Visibility 自动暂停) ----------
-// 注册:  Poller.start('key', fn, intervalMs)
-// 切模块自动清空；标签页隐藏时所有 poller 暂停，回前台立刻 catch-up 一次
+// 注册: Poller.start('key', fn, intervalMs)
+// 切模块自动清空；标签页隐藏时暂停，回前台立即 catch-up 一次。
+const _logPollTimers = new Map();
+const _logPollSeq = Object.create(null);
+
+function clearLogPoll(key) {
+  const t = _logPollTimers.get(key);
+  if (t) { clearTimeout(t); _logPollTimers.delete(key); }
+}
+
+// 统一后台日志轮询：按 key 维护序号与单一定时器，防止重复点击叠加轮询链
+async function pollLog({ key, elSel, action, params = {}, interval = 2000, follow = false, emptyText = '(无)', onDone }) {
+  clearLogPoll(key);
+  const ver = currentModuleVer();
+  const seq = (_logPollSeq[key] = (_logPollSeq[key] || 0) + 1);
+  const out = $(elSel);
+  if (!out) return;
+  out.classList.remove('hidden');
+  try {
+    const r = await api(action, params);
+    if (seq !== _logPollSeq[key] || ver !== currentModuleVer()) return;
+    if (r.error) { toast('错误: ' + r.error, 'err'); return; }
+    out.textContent = r.log || emptyText;
+    if (follow && r.running) {
+      _logPollTimers.set(key, setTimeout(() => {
+        _logPollTimers.delete(key);
+        if (ver === currentModuleVer() && seq === _logPollSeq[key]) {
+          pollLog({ key, elSel, action, params, interval, follow: true, emptyText, onDone });
+        }
+      }, interval));
+    } else if (follow && onDone) {
+      await onDone(ver, r);
+    }
+  } catch (e) {
+    if (seq === _logPollSeq[key] && ver === currentModuleVer()) {
+      out.textContent = '日志拉取失败：' + e.message;
+    }
+  }
+}
+
 const Poller = (() => {
   const handles = new Map();   // key → { fn, kick, ms, timer, starting }
-  // R311: 失败退避 — 路由器挂掉/卡死时原来每个 tick 仍打一轮（traffic 页一轮 4-5 个
-  // CGI fork），busy 锁只防重叠。连续 n 轮「全部请求失败」后额外跳过 2^(n-1)-1 个 tick
-  // （第 1 次失败不等待，之后等待 = 间隔 × 2^(n-1)，封顶约 15s），首个成功立即复位；
-  // 正常路径零开销（skip 恒 0）。
-  // 封顶 15s 而非 30s：退避越长、路由器恢复后页面越晚出数据（30s 时流量页卡死恢复
-  // 实测要 31s）；15s 仍砍掉绝大部分故障期请求，恢复最坏约一个封顶周期
-  // 以 tick 计数而非挂钟：保持 setInterval 节拍与可见性暂停/恢复逻辑原样
+  // 失败退避：连续 n 轮全部失败后跳过 2^(n-1)-1 个 tick（退避封顶 15s），
+  // 首个成功立即复位；正常路径 skip=0 无额外开销。
   const BACKOFF_CAP_MS = 15000;
   function stop(key) {
     const h = handles.get(key);
@@ -281,26 +309,24 @@ const Poller = (() => {
   }
   function clearAll() {
     for (const k of [...handles.keys()]) stop(k);
+    for (const k of [..._logPollTimers.keys()]) clearLogPoll(k);
   }
   function pauseAll() {
     for (const h of handles.values()) { if (h.timer) { clearInterval(h.timer); h.timer = null; } }
   }
   function resumeAll() {
     for (const h of handles.values()) {
-      // 跳过仍在 start() 初始化中的 handle，防 resumeAll 与 start 双触发 fn()
+      // 跳过仍在 start() 初始化中的 handle，防 resumeAll 与 start 双触发
       if (!h.timer && !h.starting) {
-        // 回前台的 catch-up 无视退避（kick）：用户回来要看新数据，也顺带探测路由器是否已恢复
+        // 回前台 catch-up 无视退避，及时刷新数据并探测路由器是否恢复
         try { h.kick(); } catch (e) { console.error('Poller fn error', e); }
-        // start() 可能已经 stop() 过 — 重检
         if (handles.get(h.key) === h) h.timer = setInterval(h.fn, h.ms);
       }
     }
   }
   function start(key, fn, ms) {
     stop(key);
-    // 再入保护：fn 多为 async（返回 Promise），setInterval 只管按时触发不等它完成。
-    // 路由器慢时（请求 >ms）不加锁会积压并发请求（15s abort 前最多 ms/15s 个叠加）。
-    // busy 期间的 tick 直接跳过 —— 丢一帧比压垮 CGI 好。
+    // 再入保护：fn 为 async 时，慢响应未落地前跳过后续 tick，避免压垮 CGI
     let busy = false;
     let fails = 0, skip = 0;
     const run = (force) => {
@@ -308,8 +334,7 @@ const Poller = (() => {
       if (skip > 0 && !force) { skip--; return; }
       skip = 0;
       const round = { ok: 0, fail: 0, pending: 0, onIdle: null };
-      // 一轮结束：本轮 API 全部失败或 fn 自己 reject 记一次失败；
-      // 有成功即复位；无任何 API 往返（如 logs-stream 找不到 DOM）不改变计数
+      // 本轮全部请求失败或 fn reject 时计失败并递增退避；任一请求成功即复位
       const judge = (rejected) => {
         busy = false;
         if (rejected || (round.fail > 0 && round.ok === 0)) {
@@ -320,8 +345,7 @@ const Poller = (() => {
           skip = 0;
         }
       };
-      // fn 已结束但本轮仍有请求在飞（Promise.all 首败即返）：busy 保持到全部落地再判，
-      // 也防下一轮叠加在这些在飞请求上；正常路径 fn 结束时 pending 恒 0，时序不变
+      // 若 fn 结束时仍有并发请求在飞，保持 busy 直至全部落地后再判定
       const settle = (rejected) => {
         if (round.pending > 0) round.onIdle = () => judge(rejected);
         else judge(rejected);
@@ -341,10 +365,8 @@ const Poller = (() => {
     const guarded = () => run(false);
     const entry = { key, fn: guarded, kick: () => run(true), ms, timer: null, starting: true };
     handles.set(key, entry);
-    // 先跑一次 — 让首帧立即可见
     guarded();
     entry.starting = false;
-    // 首跑没完前 busy=true，interval tick 自动跳过 —— 防 fn 慢于 ms 时再入
     if (!document.hidden && handles.get(key) === entry) {
       entry.timer = setInterval(guarded, ms);
     }
@@ -356,40 +378,30 @@ const Poller = (() => {
   return { start, stop, clearAll, pauseAll, resumeAll };
 })();
 
-// 模块切换计数器 — 防异步函数 await 完成后向已切走的模块写数据
+// 模块切换计数器 — 防异步请求返回后覆盖已切走的新模块
 let _moduleVer = 0;
 function currentModuleVer() { return _moduleVer; }
-// 当前模块名 — hashchange 去重用（loadModule 自己写 hash 会触发 hashchange，
-// 不去重的话每次导航点击都会把整个模块加载两遍 = 所有 API 双份请求）
+// 当前激活模块名 — 用于 hashchange 去重，避免重复加载
 let _currentModule = null;
 
-// 一次性"操作完成后刷新本模块"定时器：捕获 moduleVer，
-// 用户在等待期间切走模块就放弃刷新（之前会把用户从新模块强行拽回来）
+// 延时刷新当前模块：捕获 moduleVer，等待期间切走模块则取消刷新
 function reloadModuleAfter(name, ms) {
   const ver = _moduleVer;
   setTimeout(() => { if (ver === _moduleVer) loadModule(name); }, ms);
 }
 
-// 防双击：把 onclick handler 包一层，pending 期间禁用源按钮 + 跳过重复触发
-// 用法: <button onclick="guard(this, async () => { await api(...) })">…</button>
-// 或者: window.someHandler = guardFn(async (arg) => { ... })
-const _pendingGuard = new WeakSet();
-async function guard(btn, fn) {
-  if (btn && _pendingGuard.has(btn)) return;
-  // R107: 删 dataset._origText 死写入 — 从没有读取方（"恢复按钮文字"的未竟设想），
-  // 只往 DOM 塞 data-_orig-text 属性
-  if (btn) { _pendingGuard.add(btn); btn.disabled = true; }
-  try { return await fn(); }
-  finally {
-    if (btn) {
-      _pendingGuard.delete(btn);
-      btn.disabled = false;
-    }
+function closeProcModal() {
+  const modal = $('#proc-modal');
+  if (modal) modal.remove();
+  if (window._procModalEsc) {
+    document.removeEventListener('keydown', window._procModalEsc);
+    window._procModalEsc = null;
   }
 }
 
 function loadModule(name) {
   Poller.clearAll();
+  closeProcModal();
   _moduleVer++;
   let navGroup = name;
   let targetMod = name;
@@ -405,6 +417,9 @@ function loadModule(name) {
   if (targetMod !== 'wg') {
     try { window._lastAddedPeer = null; window._lastBatchPeers = null; } catch {}
   }
+  if (targetMod !== 'crash') {
+    try { window._crashSubs = null; window._crashStatus = null; window._crashVer = null; } catch {}
+  }
   document.body.dataset.module = targetMod;
   $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.m === navGroup));
   const subBar = $('#subtab-nav');
@@ -412,8 +427,14 @@ function loadModule(name) {
     const tabs = SUBTAB_GROUPS[navGroup];
     if (tabs) {
       subBar.classList.remove('hidden');
-      subBar.innerHTML = tabs.map(t => `<button class="${t.id === targetMod ? 'active' : ''}" data-sub="${escapeHtml(t.id)}" onclick="loadModule(this.dataset.sub)">${escapeHtml(t.label)}</button>`).join('');
+      if (subBar._group === navGroup) {
+        $$('button[data-sub]', subBar).forEach(b => b.classList.toggle('active', b.dataset.sub === targetMod));
+      } else {
+        subBar._group = navGroup;
+        subBar.innerHTML = tabs.map(t => `<button class="${t.id === targetMod ? 'active' : ''}" data-sub="${escapeHtml(t.id)}" onclick="loadModule(this.dataset.sub)">${escapeHtml(t.label)}</button>`).join('');
+      }
     } else {
+      subBar._group = null;
       subBar.classList.add('hidden');
       subBar.innerHTML = '';
     }
@@ -424,7 +445,7 @@ function loadModule(name) {
     $('#content').innerHTML = `<h1>${escapeHtml(MODULE_TITLES[targetMod] || targetMod)}</h1><p class="muted">模块未实现</p>`;
     return;
   }
-  $('#content').innerHTML = `<div class="loading"><span class="spinner"></span>加载 ${escapeHtml(MODULE_TITLES[targetMod] || targetMod)}...</div>`;
+  $('#content').innerHTML = loadingHtml(`加载 ${MODULE_TITLES[targetMod] || targetMod}...`);
   const ver = _moduleVer;
   fn().catch(e => {
     if (ver !== _moduleVer) return;
@@ -434,7 +455,15 @@ function loadModule(name) {
 
 // ============ 模块: 仪表盘 ============
 const dashState = { lastSnap: null, sparkBuf: { w1: [], w2: [] } };
-// 闪存余量告警：other_vol 存 ShellCrash/AdGuardHome，写满会截断 geodata/订阅缓存（2026-11-30 事故）
+function svcBadge(label, running, installed, mod, title) {
+  const act = mod ? ` onclick="loadModule('${mod}')" style="cursor:pointer"` : '';
+  const tip = title ? ` title="${escapeHtml(title)}"` : '';
+  if (installed === false) {
+    return `<span class="tag"${act} title="${escapeHtml((title ? title + ' · ' : '') + '未安装（可选）')}">${label} · 未装</span>`;
+  }
+  return `<span class="tag ${running ? 'ok' : 'bad'}"${act}${tip}><span class="dot"></span>${label}</span>`;
+}
+// 闪存余量告警：other_vol 存 ShellCrash/AdGuardHome，写满会截断 geodata/订阅缓存
 function dashStorageWarning(s) {
   if (!s) return '';
   const items = [
@@ -449,16 +478,8 @@ function dashStorageWarning(s) {
 
 MODULES.dashboard = async () => {
   const ver = currentModuleVer();
-  // 模块重入：丢弃上次访问遗留的快照基线 — 否则首个采样点是
-  // "离开期间的平均速率"（跨几分钟摊薄），在 sparkline 上画出误导性的凹陷
+  // 模块重入时重置快照基线与迷你图缓冲，避免跨越离开时段产生误导性的平均速率曲线
   dashState.lastSnap = null;
-  // R214: sparkBuf 一并清空 — R211 记档的「模块重入只重置 lastSnap 不清 buf」
-  // 残留：重入后第二帧起 drawSpark 把上次访问遗留的旧点与新点桥接成跨离开期
-  // 的假连续「实时」曲线（标题写着「5s 自动刷新」，左侧 ~97% 却是任意久之前
-  // 的数据，最长挂 150s 直到 30 帧洗净）；更关键的是掉线→重连整段发生在离开
-  // 期间时（loadModule 已 clearAll poller，R211 的 !cur 清空分支根本不在场）
-  // 「桥接断线期假连续曲线」经此路径完整复活。与 traffic 模块重入全量重置
-  // trafficState 同源；首次进入 buf 本为空，行为逐字节不变
   dashState.sparkBuf.w1.length = 0;
   dashState.sparkBuf.w2.length = 0;
   const dashForce = window._dashForce ? '1' : '';
@@ -468,26 +489,22 @@ MODULES.dashboard = async () => {
       <div>
         <div class="page-kicker">Router Operations</div>
         <h1>仪表盘</h1>
-        <p class="page-subtitle">双 WAN、系统资源和关键服务的实时概览</p>
+        <p class="page-subtitle">WAN 连接、系统资源和关键服务的实时概览</p>
       </div>
       <div class="page-actions">
         <button class="ghost" onclick="loadModule('diag')" title="打开网络诊断"><svg class="i-md"><use href="#i-diag"/></svg> 诊断</button>
         <button class="ghost icon-only" onclick="window._dashForce=1;loadModule('dashboard')" title="刷新">↻</button>
       </div>
     </div>
-    <div id="dash-body"><div class="loading"><span class="spinner"></span>加载中...</div></div>
+    <div id="dash-body">${loadingHtml('加载中...')}</div>
   `;
   const [d, alertHist, byDev, nat] = await Promise.all([
     api('dashboard', dashForce ? { _force: '1' } : {}),
     api('traffic_alert_history').catch(() => ({history: []})),
     api('traffic_by_device', dashForce ? { _force: '1' } : {}).catch(() => ({devices: []})),
-    // 与首屏其余快照并发，避免 NAT 分布等主块渲染后再多等一轮 CGI。
-    // 失败仍保留加载态（静默降级，同 R310 前独立请求的 catch 吞错语义）。
-    // 后端 SWR 缓存秒返，不拖慢主块首屏
+    // 与主块并发拉取 NAT 分布；失败时保留占位提示，避免阻塞首屏渲染
     api('mwan3_conn_dist').catch(() => null)
   ]);
-  // R106: 全站唯一漏守卫的模块加载器 — 请求期间切走则 #dash-body 已销毁，
-  // 直写 innerHTML 抛 TypeError 冒成红 toast（其余模块 R105 已全部加守卫）
   if (ver !== currentModuleVer()) return;
   // 热门设备：按 connections 排序取 top 6
   const topDevs = (byDev.devices || [])
@@ -495,23 +512,26 @@ MODULES.dashboard = async () => {
     .sort((a, b) => (b.connections || 0) - (a.connections || 0))
     .slice(0, 6);
   const recentAlerts = (alertHist.history || []).filter(h => Date.now()/1000 - h.ts < 86400).length;
-  // R210: 掉线 WAN 卡的 sub 原渲染「- · 0s」— 后端 wan_status_raw 对不存在的
-  // pppoe 接口恒回 "0|||0"，_dash_compute 无条件 fmt_uptime → uptime:"0s"
-  // （truthy，|| '' 兜底结构性死代码），红色「离线」正下方却标着"已连 0 秒"，
-  // 恰在掉线排障时自相矛盾（R209 mwan3 页空括号同族，dashboard WAN 卡漏网）。
-  // up 才渲染「 · uptime」段；在线路径 up⇒uptime 恒非空，输出逐字节不变
+  const wan2Cfg = d.wan2 && d.wan2.configured !== false;
+  const showMwan3 = !!(d.svc.mwan3 || d.svc.mwan3_installed || wan2Cfg);
   $('#dash-body').innerHTML = `
     <div class="grid metric-grid">
       <div class="stat ${d.wan.up ? 'green' : 'red'}">
-        <div class="label">WAN1</div>
+        <div class="label">WAN1${d.wan.iface ? ` · ${escapeHtml(d.wan.iface)}` : ''}</div>
         <div class="value status-value"><span class="status-led"></span>${d.wan.up ? '在线' : '离线'}</div>
-        <div class="sub">${d.wan.ip || '-'}${d.wan.up ? ` · ${d.wan.uptime || ''}` : ''}</div>
+        <div class="sub">${escapeHtml(d.wan.ip || '-')}${d.wan.up ? ` · ${escapeHtml(d.wan.uptime || '')}` : ''}</div>
       </div>
+      ${wan2Cfg ? `
       <div class="stat ${d.wan2.up ? 'green' : 'red'}">
-        <div class="label">WAN2</div>
+        <div class="label">WAN2${d.wan2.iface ? ` · ${escapeHtml(d.wan2.iface)}` : ''}</div>
         <div class="value status-value"><span class="status-led"></span>${d.wan2.up ? '在线' : '离线'}</div>
-        <div class="sub">${d.wan2.ip || '-'}${d.wan2.up ? ` · ${d.wan2.uptime || ''}` : ''}</div>
-      </div>
+        <div class="sub">${escapeHtml(d.wan2.ip || '-')}${d.wan2.up ? ` · ${escapeHtml(d.wan2.uptime || '')}` : ''}</div>
+      </div>` : `
+      <div class="stat">
+        <div class="label">WAN2</div>
+        <div class="value status-value" style="font-size:15px">未配置</div>
+        <div class="sub">单 WAN 模式</div>
+      </div>`}
       <div class="stat ${d.sys.cpu > 80 ? 'orange' : ''}">
         <div class="label">CPU 负载</div>
         <div class="value">${d.sys.cpu}%</div>
@@ -536,10 +556,10 @@ MODULES.dashboard = async () => {
     <h2>服务状态 ${recentAlerts > 0 ? `<a href="#traffic" onclick="if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return; loadModule('traffic'); return false" class="tag warn" style="margin-left:8px;cursor:pointer">24h 内 ${recentAlerts} 条告警 →</a>` : ''}</h2>
     <div class="card compact dash-service-card">
       <div class="row">
-        <span class="tag ${d.svc.mwan3 ? 'ok' : 'bad'}"><span class="dot"></span>mwan3</span>
-        <span class="tag ${d.svc.wg ? 'ok' : 'bad'}"><span class="dot"></span>WireGuard</span>
-        <span class="tag ${d.svc.ddns ? 'ok' : 'bad'}"><span class="dot"></span>dual-ddns</span>
-        <span class="tag ${d.svc.crash ? 'ok' : 'bad'}" onclick="loadModule('crash')" style="cursor:pointer"><span class="dot"></span>ShellCrash</span>
+        ${svcBadge('mwan3', d.svc.mwan3, d.svc.mwan3_installed, 'mwan3', '双 WAN 分流')}
+        ${svcBadge('WireGuard', d.svc.wg, d.svc.wg_installed, 'wg', '异地组网')}
+        ${svcBadge('dual-ddns', d.svc.ddns, d.svc.ddns_installed, 'ddns', 'Cloudflare DDNS')}
+        ${svcBadge('ShellCrash', d.svc.crash, d.svc.crash_installed, 'crash', '点击管理 ShellCrash')}
         <span class="tag ${d.svc.mihub_runc ? 'ok' : ''}" onclick="loadModule('mihub')" style="cursor:pointer" title="点击管理小米中枢拆包"><span class="dot"></span>${d.svc.mihub_runc ? '中枢 runc' : '中枢拆包'}</span>
         ${d.svc.agh === undefined ? '' : `<span class="tag ${d.svc.agh === 1 ? 'ok' : d.svc.agh > 1 ? 'warn' : 'bad'}" title="${d.svc.agh > 1 ? '有重复实例，白占内存' : 'LAN DNS（53→5353）'}"><span class="dot"></span>AdGuardHome${d.svc.agh > 1 ? ` ×${d.svc.agh}` : ''}</span>`}
         <div class="mini-toolbar">
@@ -553,14 +573,14 @@ MODULES.dashboard = async () => {
 
     ${dashStorageWarning(d.storage)}
 
-    <h2>P2P 端口提示</h2>
+    ${showMwan3 ? `<h2>P2P 端口提示</h2>
     <div class="hint dash-hint">
       <div>
         <strong>预留 P2P 端口：TCP+UDP 30000-30009</strong> → wan_2<br>
         装 qBittorrent / Transmission 时，把“监听端口”设成 <code>30000</code>（或 30001-30009 中任一），自动走第二条线。
       </div>
       <button class="ghost small" onclick="loadModule('mwan3')">查看分流规则</button>
-    </div>
+    </div>` : ''}
 
     <h2>NAT 连接分布 <span class="muted small">进入页面时快照</span></h2>
     <div class="card compact">
@@ -578,23 +598,24 @@ MODULES.dashboard = async () => {
       }).join('')}
     </div>` : ''}
 
-    <h2>双 WAN 实时流量 <span class="muted small">5s 自动刷新</span></h2>
+    <h2>${wan2Cfg ? '双 WAN 实时流量' : 'WAN1 实时流量'} <span class="muted small">5s 自动刷新</span></h2>
     <div class="card">
-      <div class="dual-wan-grid">
+      <div class="${wan2Cfg ? 'dual-wan-grid' : ''}">
         <div class="spark-panel">
           <div class="spark-panel-head">
-            <strong>WAN1</strong>
+            <strong>WAN1${d.wan.iface ? ` · ${escapeHtml(d.wan.iface)}` : ''}</strong>
             <span id="dash-rate-w1" class="small muted">采样中...</span>
           </div>
           <svg id="dash-spark-w1" width="100%" height="40" viewBox="0 0 200 40" preserveAspectRatio="none" style="display:block"></svg>
         </div>
+        ${wan2Cfg ? `
         <div class="spark-panel">
           <div class="spark-panel-head">
-            <strong>WAN2</strong>
+            <strong>WAN2${d.wan2.iface ? ` · ${escapeHtml(d.wan2.iface)}` : ''}</strong>
             <span id="dash-rate-w2" class="small muted">采样中...</span>
           </div>
           <svg id="dash-spark-w2" width="100%" height="40" viewBox="0 0 200 40" preserveAspectRatio="none" style="display:block"></svg>
-        </div>
+        </div>` : ''}
       </div>
       <div class="muted small spark-legend">
         <span style="color:var(--green)">━ 下行</span>
@@ -602,8 +623,8 @@ MODULES.dashboard = async () => {
       </div>
     </div>
 
-    <h2>mwan3 策略状态</h2>
-    <pre>${escapeHtml(d.mwan3_status || '(无数据)')}</pre>
+    ${(d.mwan3_status || d.svc.mwan3_installed) ? `<h2>mwan3 策略状态</h2>
+    <pre>${escapeHtml(d.mwan3_status || '(无数据)')}</pre>` : ''}
   `;
   // 启动 dashboard 流量轮询（Poller 自动 Page-Visibility 暂停 + 立刻执行一次）
   // moduleVer 守卫：用户在 await 期间切走了别的模块就不再启动 poller
@@ -611,76 +632,69 @@ MODULES.dashboard = async () => {
   if (nat) renderDashNat($('#dash-nat'), nat);
 };
 
-function renderDashNat(el, r) {
+function renderNatDist(el, r, { wan1Label, wan2Label, otherLabel, totalLabel, pctDigits = 0, barHeight = 6, rowGap = '' }) {
   if (!el) return;
-  const w1pct = r.total > 0 ? (r.wan1 * 100 / r.total).toFixed(0) : 0;
-  const w2pct = r.total > 0 ? (r.wan2 * 100 / r.total).toFixed(0) : 0;
-  const opct  = r.total > 0 ? (r.other * 100 / r.total).toFixed(0) : 0;
+  const w1pct = r.total > 0 ? (r.wan1 * 100 / r.total).toFixed(pctDigits) : '0';
+  const w2pct = r.total > 0 ? (r.wan2 * 100 / r.total).toFixed(pctDigits) : '0';
+  const opct  = r.total > 0 ? (r.other * 100 / r.total).toFixed(pctDigits) : '0';
   el.innerHTML = `
-      <div class="row" style="gap:16px;flex-wrap:wrap">
-        <span><strong style="color:var(--green)">WAN1</strong> ${r.wan1} <span class="muted">(${w1pct}%)</span></span>
-        <span><strong style="color:var(--accent)">WAN2</strong> ${r.wan2} <span class="muted">(${w2pct}%)</span></span>
-        <span><strong style="color:var(--text-3)">其它</strong> ${r.other} <span class="muted">(${opct}%)</span></span>
-        <span class="muted" style="margin-left:auto">总 ${r.total}</span>
+      <div class="row"${rowGap ? ` style="${rowGap}"` : ''}>
+        <span>${wan1Label}: <strong>${r.wan1}</strong> <span class="muted">(${w1pct}%)</span></span>
+        <span>${wan2Label}: <strong>${r.wan2}</strong> <span class="muted">(${w2pct}%)</span></span>
+        <span>${otherLabel}: <strong>${r.other}</strong> <span class="muted">(${opct}%)</span></span>
+        <span class="muted" style="margin-left:auto">${totalLabel} ${r.total}</span>
       </div>
-      <div style="display:flex;height:6px;border-radius:3px;overflow:hidden;margin-top:8px;background:var(--bg-3)">
+      <div style="display:flex;height:${barHeight}px;border-radius:${Math.round(barHeight / 2)}px;overflow:hidden;margin-top:8px;background:var(--bg-3)">
         <div style="background:var(--green);width:${w1pct}%" title="WAN1 ${r.wan1}"></div>
         <div style="background:var(--accent);width:${w2pct}%" title="WAN2 ${r.wan2}"></div>
         <div style="background:var(--text-3);width:${opct}%" title="其它 ${r.other}"></div>
-      </div>
-    `;
+      </div>`;
+}
+
+function renderDashNat(el, r) {
+  renderNatDist(el, r, {
+    wan1Label: '<strong style="color:var(--green)">WAN1</strong>',
+    wan2Label: '<strong style="color:var(--accent)">WAN2</strong>',
+    otherLabel: '<strong style="color:var(--text-3)">其它</strong>',
+    totalLabel: '总',
+    pctDigits: 0,
+    barHeight: 6,
+    rowGap: 'gap:16px;flex-wrap:wrap',
+  });
 }
 
 async function updateDashRate() {
-  // DOM 已切走时只需 return（Poller 由 loadModule clearAll 停掉；
-  // 原 clearInterval(dashState.timer) 是 setInterval 遗留死代码，timer 恒为 null）
   if (!$('#dash-rate-w1')) return;
   try {
     const snap = await api('traffic_snapshot');
     if (dashState.lastSnap) {
       const dt = snap.ts - dashState.lastSnap.ts;
-      // R215: 采样会话断裂守卫 — Page Visibility 隐藏页只 pauseAll 不清
-      // dashState（R214 只收口了模块重入这道门；隐藏/恢复不经 MODULES.dashboard，
-      // lastSnap 和 sparkBuf 双双存活），回前台 catch-up 帧的 dt = 整段隐藏时长：
-      // ① 该帧速率 = (cur-prev)/dt 是跨任意久摊薄的假「实时」值，挂在「5s 自动
-      // 刷新」标题下；② 它作为桥接点被 push 进 sparkBuf，drawSpark 把隐藏前
-      // 旧点与恢复后新点连成跨离开期假连续曲线（左侧 ~97% 是任意久前数据），
-      // 最长挂 150s；③ 掉线→重连整段发生在隐藏期时 poller 停着、R211 的 !cur
-      // 分支不在场，断线期被无声桥接 — R211（在场掉线）/R214（模块重入）同族
-      // 伪像的第三道门。在场稳态 dt≈5；busy-lock 跳帧 + 15s 超时/瞬时失败下
-      // 最长合法间隙 ~20s ⇒ dt>30 只能是隐藏页/系统睡眠/采样长中断，与重入
-      // 同义（proc_list 后端 SNAP_AGE>300「太久不算」同思想）：清 buf+迷你图、
-      // 文案回「采样中...」（与进入首帧同源），本帧只重建基线不画摊薄点，
-      // 下一帧（5s 后）起恢复真实采样。在场路径 dt≤30 逐字节不变
+      // 采样间隔超过 30s 视为页面隐藏/休眠导致的会话断裂：清空缓冲并重建基线，避免画出跨时段摊薄曲线
       if (dt > 30) {
         for (const [bufKey, rateId, sparkId] of [['w1', '#dash-rate-w1', '#dash-spark-w1'], ['w2', '#dash-rate-w2', '#dash-spark-w2']]) {
           dashState.sparkBuf[bufKey].length = 0;
           const svg = $(sparkId);
-          if (svg) svg.innerHTML = '';
+          if (svg) { svg._lastHTML = ''; svg.innerHTML = ''; }
           const rateEl = $(rateId);
           if (rateEl) rateEl.textContent = '采样中...';
         }
       } else if (dt > 0) {
+        const findIface = (list, name) => list.find(x => x.name === name || (name === 'wan' && x.name === 'pppoe-wan') || (name === 'wan_2' && x.name === 'pppoe-wan_2'));
         const calc = (name, bufKey, rateId, sparkId) => {
-          const cur = snap.ifaces.find(x => x.name === name);
-          // R211: 掉线 WAN 的实时流量面板伪像（R209/R210 掉线渲染同族，spark
-          // 面板漏网）— PPPoE 掉线时 pppoe-wanX netdev 不存在，traffic_snapshot
-          // 的 getline 失败直接跳过该接口，cur 恒 undefined 早退：进页时
-          // 「采样中...」永挂（像一直在采样），页开着掉线则最后一帧速率+迷你图
-          // 冻结在「5s 自动刷新」标题下（上方 WAN 卡已示离线，自相矛盾）。
-          // 如实标「离线」（与 WAN 卡主行/R209 文案同源）并清掉冻结的迷你图
-          // 与 sparkBuf（防重连后旧点跨断线期画出连续假曲线）；在线路径逐字节不变
+          if (!$(sparkId)) return;
+          const cur = findIface(snap.ifaces, name);
+          // 断线或接口未就绪时标记离线并清空缓冲与迷你图
           if (!cur) {
             const rateEl = $(rateId);
             if (rateEl) rateEl.innerHTML = '<span class="muted">离线</span>';
             if (dashState.sparkBuf[bufKey].length) {
               dashState.sparkBuf[bufKey].length = 0;
               const svg = $(sparkId);
-              if (svg) svg.innerHTML = '';
+              if (svg) { svg._lastHTML = ''; svg.innerHTML = ''; }
             }
             return;
           }
-          const prev = dashState.lastSnap.ifaces.find(x => x.name === name);
+          const prev = findIface(dashState.lastSnap.ifaces, name);
           if (!prev) return;
           const rx = Math.max(0, (cur.rx - prev.rx) / dt);
           const tx = Math.max(0, (cur.tx - prev.tx) / dt);
@@ -691,8 +705,8 @@ async function updateDashRate() {
           if (dashState.sparkBuf[bufKey].length > 30) dashState.sparkBuf[bufKey].shift();
           drawSpark(sparkId, dashState.sparkBuf[bufKey]);
         };
-        calc('pppoe-wan', 'w1', '#dash-rate-w1', '#dash-spark-w1');
-        calc('pppoe-wan_2', 'w2', '#dash-rate-w2', '#dash-spark-w2');
+        calc('wan', 'w1', '#dash-rate-w1', '#dash-spark-w1');
+        calc('wan_2', 'w2', '#dash-rate-w2', '#dash-spark-w2');
       }
     }
     dashState.lastSnap = snap;
@@ -703,18 +717,20 @@ function drawSpark(sel, pts) {
   const svg = $(sel);
   if (!svg || pts.length < 2) return;
   const W = 200, H = 40;
-  const maxV = Math.max(...pts.flatMap(p => [p.rx, p.tx]), 1);
+  let maxV = 1;
+  for (const p of pts) {
+    if (p.rx > maxV) maxV = p.rx;
+    if (p.tx > maxV) maxV = p.tx;
+  }
   const x = i => i / (pts.length - 1) * W;
   const y = v => H - 2 - (v / maxV) * (H - 4);
   const rxPath = 'M ' + pts.map((p, i) => `${x(i).toFixed(0)},${y(p.rx).toFixed(0)}`).join(' L ');
   const txPath = 'M ' + pts.map((p, i) => `${x(i).toFixed(0)},${y(p.tx).toFixed(0)}`).join(' L ');
-  // R256: stroke 走 CSS 变量（SVG presentation attribute 不支持 var()，须走
-  // style）— 旧硬编码 #4ade80/#2dd4bf 是暗主题原值，亮色主题下白卡上仅
-  // 1.7:1/1.9:1 且与下方图例（var(--green)/var(--accent)，亮色为深色系）对不上
-  svg.innerHTML = `
+  // 使用 inline style 绑定 CSS 变量（SVG presentation 属性不支持 var()），保证亮暗主题对比度一致
+  setHTMLIfChanged(svg, `
     <path d="${rxPath}" fill="none" style="stroke:var(--green)" stroke-width="1.5"/>
     <path d="${txPath}" fill="none" style="stroke:var(--accent)" stroke-width="1.5"/>
-  `;
+  `);
 }
 
 // ============ 模块: mwan3 ============
@@ -733,9 +749,7 @@ MODULES.mwan3 = async () => {
       <td class="actions"><button class="red" data-mac="${escapeHtml(x.mac||'')}" onclick="mwan3DelMac(this.dataset.mac)">删</button></td>
     </tr>`).join('') : '<tr><td colspan="4" class="no-data">尚未绑定任何设备</td></tr>';
 
-  // R148: ip_count 是全部域名共享 ipset（wan2_baidu）的合计 — dnsmasq 把所有
-  // 绑定域名解析出的 IP 灌进同一个 set，按域名拆分在 ipset 层面不存在；
-  // 每行显示同一合计值，表头如实标注，避免读成「该域名解析了 N 个 IP」
+  // ip_count 为全部绑定域名共享 ipset（wan2_baidu）的合计 IP 数，表头已标明避免误读
   const domsHTML = d.domains.length ? d.domains.map(x => `
     <tr>
       <td><code>${escapeHtml(x.domain || '')}</code></td>
@@ -748,6 +762,8 @@ MODULES.mwan3 = async () => {
       <button class="ghost" onclick="mwan3Restart()">🔄 重启 mwan3</button>
       <button class="ghost icon-only" onclick="loadModule('mwan3')">↻</button>
     </span></h1>
+
+    ${d.installed === false ? '<div class="hint warn">未检测到 <code>mwan3</code>（单 WAN 路由器无需启用本模块）；仅在系统安装并启用 mwan3 后生效。</div>' : ''}
 
     <div class="hint">
       绑到 wan_2 的设备/域名/端口可独立配置。每次改动两种保存模式：
@@ -850,33 +866,23 @@ MODULES.mwan3 = async () => {
 };
 
 async function loadConnDist() {
+  const ver = currentModuleVer();
   const el = $('#mwan3-conn-dist');
   if (!el) return;
   try {
     const r = await api('mwan3_conn_dist');
-    const w1pct = r.total > 0 ? (r.wan1 * 100 / r.total).toFixed(1) : '0';
-    const w2pct = r.total > 0 ? (r.wan2 * 100 / r.total).toFixed(1) : '0';
-    const otherpct = r.total > 0 ? (r.other * 100 / r.total).toFixed(1) : '0';
-    // R209: WAN 掉线时后端 wanX_ip 恒为空串（ifconfig pppoe-wanX 无 inet 行
-    // 即空，该 WAN 计数也必为 0）— 原来渲染成「WAN2 (): 0 (0.0%)」空括号，
-    // 像渲染故障且丢掉了"为什么是 0"的关键信息。空值标「离线」，与 VLAN 页
-    // WAN 表的在线/离线文案同源；IP 有值路径逐字节不变（sed [0-9.]* 白名单
-    // 提取，裸插安全性维持既档）
-    el.innerHTML = `
-      <div class="row">
-        <span>WAN1 (${r.wan1_ip || '离线'}): <strong>${r.wan1}</strong> (${w1pct}%)</span>
-        <span>WAN2 (${r.wan2_ip || '离线'}): <strong>${r.wan2}</strong> (${w2pct}%)</span>
-        <span>其它/内网: <strong>${r.other}</strong> (${otherpct}%)</span>
-        <span class="muted" style="margin-left:auto">总计 ${r.total}</span>
-      </div>
-      <div style="display:flex;height:8px;border-radius:4px;overflow:hidden;margin-top:8px;background:var(--bg-3)">
-        <div style="background:var(--green);width:${w1pct}%" title="WAN1 ${r.wan1}"></div>
-        <div style="background:var(--accent);width:${w2pct}%" title="WAN2 ${r.wan2}"></div>
-        <div style="background:var(--text-3);width:${otherpct}%" title="其它 ${r.other}"></div>
-      </div>
-    `;
+    if (ver !== currentModuleVer()) return;
+    // WAN 掉线时 ip 为空串，显示「离线」以与 WAN 状态表一致
+    renderNatDist(el, r, {
+      wan1Label: `WAN1 (${escapeHtml(r.wan1_ip || '离线')})`,
+      wan2Label: `WAN2 (${escapeHtml(r.wan2_ip || '离线')})`,
+      otherLabel: '其它/内网',
+      totalLabel: '总计',
+      pctDigits: 1,
+      barHeight: 8,
+    });
   } catch (e) {
-    el.innerHTML = '<span class="muted small">加载失败</span>';
+    if (ver === currentModuleVer()) el.innerHTML = '<span class="muted small">加载失败</span>';
   }
 }
 
@@ -897,8 +903,7 @@ window.mwan3AddDomain = async (save) => {
   const d = $('#new-domain').value.trim();
   if (!d) return;
   const r = await api('mwan3_add_domain', { domain: d, save: save ? '1' : '0' });
-  // R106: 后端 save=0 只做格式校验（不写 dnsmasq 不 restart）— 原来试运行也整页
-  // reload：白跑一次 mwan3_get 且把刚敲的域名清掉，想真保存还得重敲
+  // save=0 仅做格式校验而不写入配置，保留输入框以便用户继续保存
   toast(r.ok ? (save ? '已保存' : '🧪 校验通过（未写入，点 💾 保存才生效）') : ('错误: ' + r.error), r.ok ? 'ok' : 'err');
   if (r.ok && save) loadModule('mwan3');
 };
@@ -917,7 +922,7 @@ window.mwan3QuickPolicy = async (p) => {
 
 window.mwan3Restart = async () => {
   toast('正在重启 mwan3...', 'warn');
-  // R106: mwan3 restart 规则多时可超 15s → 30s 兜底；catch 把失败落成明确 toast
+  // mwan3 规则较多时重启耗时较长，放宽超时至 30s
   try {
     const r = await api('mwan3_restart', {}, { timeoutMs: 30000 });
     toast(r.ok ? '✓ mwan3 已重启' : ('错误: ' + r.error), r.ok ? 'ok' : 'err');
@@ -928,17 +933,18 @@ window.mwan3Restart = async () => {
 
 // 端口规则 CRUD
 async function renderPortRules() {
+  const ver = currentModuleVer();
   const el = $('#port-rules-table');
   if (!el) return;
-  // R106: catch 补上 — 原来失败时"加载中"卡死 + unhandledrejection 红 toast
   let d;
   try { d = await api('mwan3_get_ports'); }
-  catch (e) { el.innerHTML = `<span class="muted small">加载失败：${escapeHtml(e.message)}</span>`; return; }
+  catch (e) { if (ver === currentModuleVer()) el.innerHTML = `<span class="muted small">加载失败：${escapeHtml(e.message)}</span>`; return; }
+  if (ver !== currentModuleVer()) return;
   const policyLabel = p => ({
     wan_only: 'WAN1 only', wan_wanb: 'WAN1 → WAN2',
     wanb_only: 'WAN2 only', wanb_wan: 'WAN2 → WAN1', balanced: '双线分流'
   })[p] || p || '-';
-  // 安全：name/proto/port 都已后端 case 校验，但仍 escapeHtml + dataset 防御深度
+  // 安全：name/proto/port 均走 escapeHtml + dataset 转义
   el.innerHTML = d.rules.length ? `<table>
     <thead><tr><th>规则名</th><th>协议</th><th>src port</th><th>dest port</th><th>策略</th><th>状态</th><th class="actions">操作</th></tr></thead>
     <tbody>${d.rules.map(r => `<tr>
@@ -961,10 +967,8 @@ window.mwan3AddPort = async (save) => {
   if (!name) { toast('规则名不能空', 'err'); return; }
   if (!src && !dst) { toast('至少填一个端口', 'err'); return; }
   const r = await api('mwan3_add_port', { name, proto, src_port: src, dest_port: dst, policy, save: save ? '1' : '0' });
-  // R106: 后端 dry-run 不再 uci set（幻影规则不进暂存区）— 文案如实，
-  // 且试运行成功保留表单（清空会逼用户重敲一遍才能真保存）
+  // 试运行时仅做后端校验而不写入配置，保留表单便于用户继续保存
   toast(r.ok ? (save ? '✓ 已保存' : '🧪 校验通过（未写入，点 💾 保存才生效）') : ('错误: ' + r.error), r.ok ? 'ok' : 'err');
-  // R106: await 期间切走模块则输入框为 null（renderPortRules 内部已自带守卫）
   const nm = $('#new-port-name');
   if (r.ok && save && nm) { nm.value=''; $('#new-port-src').value=''; $('#new-port-dst').value=''; renderPortRules(); }
 };
@@ -980,19 +984,13 @@ window.mwan3DelPort = async (name) => {
 MODULES.vlan = async () => {
   const ver = currentModuleVer();
   const d = await api('vlan_get');
-  if (ver !== currentModuleVer()) return;   // 已切走，别覆盖新模块
-  // R280: PPPoE 密码框必须显式 autocomplete="new-password"（账号框配对 off）—
-  // 无该属性时 Chrome 把「预填账号 text + password」对按登录表单启发式处理，
-  // 将本站已存凭据（登录页 current-password = 面板 root 密码）静默自动填充进
-  // 「新密码（空=不改）」框，契约被无声打破：用户只想改账号点【保存并重连】，
-  // PPPoE 密码被换成面板登录密码 → CHAP/PAP 认证失败断 WAN。后端 R135/R180
-  // 加固均不防此路（非空即视为有意修改）。new-password 语义下浏览器从不静默
-  // 填充（至多下拉建议，需显式选择）
+  if (ver !== currentModuleVer()) return;
+  // PPPoE 密码框显式声明 autocomplete="new-password"（账号框为 off），避免浏览器将站点登录密码静默自动填充进「新密码（空=不改）」框
   $('#content').innerHTML = `
     <h1>🌐 VLAN / WAN 配置</h1>
     <div class="hint">
       小米固件 UI 不暴露 VLAN tag，这里直接读写 <code>/etc/config/network</code>。<br>
-      <strong>"试运行"</strong>仅校验并预览将写入的改动，不动任何配置（R104 起后端零写入）。
+      <strong>"试运行"</strong>仅校验并预览将写入的改动，不动任何配置（后端零写入）。
     </div>
 
     <h2>当前 WAN 接口</h2>
@@ -1085,7 +1083,6 @@ window.vlanSet = async (save) => {
   const v2 = $('#wan2-vlan').value;
   if (save && !confirm('改 VLAN tag 会重启网络，短暂断网 5-10 秒。确定？')) return;
   const r = await api('vlan_set', { wan1_vlan: v1, wan2_vlan: v2, save: save ? '1' : '0' });
-  // R106: await 期间切走模块则元素为 null（同 crashLoadRuntimeMem 根因）
   const log = $('#vlan-log');
   if (log) { log.classList.remove('hidden'); log.textContent = r.log || JSON.stringify(r); }
   toast(r.ok ? '✓ 已执行' : '错误', r.ok ? 'ok' : 'err');
@@ -1131,6 +1128,7 @@ MODULES.wg = async () => {
     </h1>
 
     <h2>服务端</h2>
+    ${d.installed === false ? '<div class="hint warn" style="margin-bottom:12px">未检测到 <code>/data/other/wg/wireguard-go</code> 或 <code>wg0.conf</code>（可选组件）。</div>' : ''}
     <div class="card">
       <div class="row" style="margin-bottom:8px">
         <span>状态: <span class="tag ${d.running ? 'ok' : 'bad'}">${d.running ? '运行中' : '未运行'}</span></span>
@@ -1256,18 +1254,14 @@ window.wgBatchAdd = async () => {
   if (!confirm(`将创建 ${count} 个 peer (${prefix}-1 ... ${prefix}-${count})，确定？`)) return;
   const r = await api('wg_batch_add', { prefix, count });
   if (!r.ok) { toast(r.error || '失败', 'err'); return; }
-  // R295: 空守卫补上 — R106 全站收口时本站点因「查询与直写分两行」漏出扫描
-  // 口径（当年只扫 await 后 `$('#…').prop=` 单行直写点）：批量生成 10 对密钥
-  // 要跑几秒，期间切走模块则 out 为 null → TypeError → unhandledrejection
-  // 红 toast 盖在新模块上。且私钥暂存必须在本门**之后**：loadModule 切走 wg
-  // 时已按 R110 清掉 _lastBatchPeers，响应后到再写回会让含客户端私钥的数组
-  // 在别的模块上无限期驻留 window（下载按钮已随 DOM 销毁，留着纯是泄露面）
+  const ver = currentModuleVer();
   const out = $('#wg-batch-out');
-  if (!out) {
+  if (!out || ver !== currentModuleVer()) {
     toast(`已创建 ${r.created} 个 peer，但你已离开 WG 页 — 客户端配置无法找回，请回 WG 页删除后重新生成`, 'warn', 8000);
     return;
   }
-  // 通过 index 引用 peer，避免在 HTML/JS 里内插任意字符串（XSS / 引号转义 bug）
+  // 在 DOM 守卫之后写入全局暂存，避免切走模块后将含客户端私钥的数组留在 window 上
+  // 通过 index 引用 peer，避免在 HTML/JS 里内插任意字符串
   window._lastBatchPeers = r.peers;
   window._batchFmt = 'wg';
   out.innerHTML = `
@@ -1306,36 +1300,36 @@ window.wgBatchSetFmt = (f) => {
   toast(`输出格式: ${f.toUpperCase()}`, 'info', 1500);
 };
 
-// 通过 index 取回 peer 数据，避免在 HTML/JS 字符串里内插用户/外部数据
+const WG_FMT_EXT = { wg: 'conf', clash: 'yaml', clashfull: 'yaml', sr: 'txt' };
+const safePeerName = name => (name || 'peer').replace(/[^a-zA-Z0-9_-]/g, '_');
+
+// 通过 index 取回 peer 数据，避免在 HTML/JS 字符串里内插外部数据
 window.wgBatchDownload = (i, fmt) => {
   const p = (window._lastBatchPeers || [])[Number(i)];
   if (!p) return;
   fmt = fmt || 'wg';
-  const ext = { wg: 'conf', clash: 'yaml', clashfull: 'yaml', sr: 'txt' }[fmt] || 'txt';
-  const safe = (p.name || 'peer').replace(/[^a-zA-Z0-9_-]/g, '_');
-  downloadText(`${safe}-${fmt}.${ext}`, wgRender(fmt, p.conf, p.name));
+  const ext = WG_FMT_EXT[fmt] || 'txt';
+  downloadText(`${safePeerName(p.name)}-${fmt}.${ext}`, wgRender(fmt, p.conf, p.name));
 };
 window.wgBatchCopy = (i, fmt) => {
   const p = (window._lastBatchPeers || [])[Number(i)];
   if (!p) return;
   fmt = fmt || 'wg';
-  copyText(wgRender(fmt, p.conf, p.name)).then(ok => toast(ok ? `✓ ${fmt.toUpperCase()} 已复制` : '复制失败（浏览器限制）', ok ? 'ok' : 'err'));
+  copyWithToast(wgRender(fmt, p.conf, p.name), `✓ ${fmt.toUpperCase()} 已复制`);
 };
 
 window.wgBatchZip = (fmt) => {
-  // 简易：把所有指定格式拼成一个 .txt（无原生 zip 库）
+  // 合并导出为单个 .txt 文件（浏览器端无原生 zip 压缩）
   const peers = window._lastBatchPeers || [];
   if (!peers.length) return;
   fmt = fmt || 'wg';
-  const ext = { wg: 'conf', clash: 'yaml', clashfull: 'yaml', sr: 'txt' }[fmt] || 'txt';
+  const ext = WG_FMT_EXT[fmt] || 'txt';
   const all = peers.map(p => `===== ${p.name}.${ext} =====\n${wgRender(fmt, p.conf, p.name)}`).join('\n\n');
   downloadText(`wg-peers-${fmt}-${Date.now()}.txt`, all);
 };
 
 window.wgExportAll = async () => {
   const r = await api('wg_export_all');
-  // R202: 失败原因如实带出 — 唯一 ok:false 来源是 wg0.conf 不存在（WG 未初始
-  // 化时模块照常渲染出本按钮），原来只报笼统「导出失败」，用户无从知道差在哪
   if (!r.ok) { toast('导出失败: ' + (r.error || '未知错误'), 'err'); return; }
   if (!r.peers.length) { toast('没有 peer', 'warn'); return; }
   const txt = `# WireGuard peer 摘要（${r.peers.length} 个） 导出时间: ${new Date().toLocaleString()}\n# 注意：服务端不存私钥，客户端 .conf 需在添加时保存\n\n` +
@@ -1355,11 +1349,10 @@ window.downloadText = (filename, text) => {
 window.wgAutoIp = async () => {
   const r = await api('wg_next_ip');
   if (r.next_ip) {
-    const el = $('#peer-ip');   // R106: await 期间切走模块则为 null
+    const el = $('#peer-ip');
     if (el) el.value = r.next_ip;
     toast(`✓ 自动分配 ${r.next_ip}（当前已用 ${r.used} 个）`, 'ok');
   } else {
-    // R123: 10.10.0.2-254 全占时后端回空串（旧版回 "/32" 假成功）
     toast(`IP 段已用满（已用 ${r.used} 个），请先删除闲置 peer`, 'err');
   }
 };
@@ -1367,8 +1360,6 @@ window.wgAutoIp = async () => {
 window.wgSetMode = (m) => {
   $('#mode-split').classList.toggle('active', m === 'split');
   $('#mode-full').classList.toggle('active', m === 'full');
-  $('#mode-split').dataset.selected = m === 'split' ? '1' : '';
-  $('#mode-full').dataset.selected = m === 'full' ? '1' : '';
 };
 
 // ---------- 配置格式转换器（wg / clash / clash-full / shadowrocket）----------
@@ -1390,9 +1381,7 @@ function parseWgConf(conf) {
   return res;
 }
 
-// R113: YAML 双引号串转义 — 单个添加流程的 name 是原始输入（后端 tr 清洗只影响
-// 服务端存储，响应不回传清洗名），含 " 或 \ 时这里直接内插会产出非法 YAML，
-// 用户粘进 Clash 整份 config 解析失败。批量流程的 name 来自后端（已清洗）不受影响
+// 转义 YAML 双引号字符串中的反斜杠与引号，防止节点名称破坏 config.yaml 语法
 function yamlStr(s) {
   return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
@@ -1516,12 +1505,9 @@ window.wgAddPeer = async () => {
   if (!r.ok) { toast('错误: ' + r.error, 'err'); return; }
 
   const out = $('#wg-peer-out');
-  if (!out) return;   // R106: await 期间切走模块（peer 已加成功，回 WG 页可见）
+  if (!out) return;
 
-  // 暂存供格式切换 / 复制 / 下载 / QR 用
-  // R295: 赋值移到空守卫之后 — 原来先写再判：切走模块时 loadModule 已按 R110
-  // 清掉 _lastAddedPeer，慢响应再写回会让含客户端私钥的 conf 在别的模块上
-  // 无限期驻留 window（wgFmt/复制/下载按钮已随 DOM 销毁，留着纯是泄露面）
+  // 在 DOM 守卫之后写入全局暂存，切走模块时不再残留含私钥的配置
   window._lastAddedPeer = { name, conf: r.client_conf, mode: r.mode, psk: r.psk, fmt: 'wg' };
   out.classList.remove('hidden');
   out.innerHTML = `
@@ -1600,16 +1586,14 @@ window.wgFmt = (f) => {
 window.wgCopyCur = () => {
   const peer = window._lastAddedPeer;
   if (!peer) return;
-  const txt = wgRender(peer.fmt, peer.conf, peer.name);
-  copyText(txt).then(ok => toast(ok ? `✓ 已复制 ${peer.fmt.toUpperCase()} 格式` : '复制失败（浏览器限制）', ok ? 'ok' : 'err'));
+  copyWithToast(wgRender(peer.fmt, peer.conf, peer.name), `✓ 已复制 ${peer.fmt.toUpperCase()} 格式`);
 };
 
 window.wgDownloadCur = () => {
   const peer = window._lastAddedPeer;
   if (!peer) return;
-  const safe = (peer.name || 'peer').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const ext = { wg: 'conf', clash: 'yaml', clashfull: 'yaml', sr: 'txt' }[peer.fmt] || 'txt';
-  downloadText(`${safe}-${peer.fmt}.${ext}`, wgRender(peer.fmt, peer.conf, peer.name));
+  const ext = WG_FMT_EXT[peer.fmt] || 'txt';
+  downloadText(`${safePeerName(peer.name)}-${peer.fmt}.${ext}`, wgRender(peer.fmt, peer.conf, peer.name));
 };
 
 // 🩺 健康检查 — 从路由器 ping 每个 peer 的 10.10.0.x
@@ -1617,14 +1601,14 @@ let wgPinging = false;
 window.wgPingPeers = async () => {
   if (wgPinging) return;
   wgPinging = true;
+  const ver = currentModuleVer();
   const out = $('#wg-ping-out');
-  out.innerHTML = '<div class="loading"><span class="spinner"></span>并行 ping 所有 peer（各 5 次采样，约 5-6 秒）...</div>';
+  out.innerHTML = loadingHtml('并行 ping 所有 peer（各 5 次采样，约 5-6 秒）...');
   let r;
-  // R106: 后端已并行化（~5s/批），30s 兜底覆盖 peer 极多分批的情况；
-  // catch 补上 — 原来失败时 spinner 永远转 + 冒"未处理错误"红 toast
   try { r = await api('wg_ping_peers', {}, { timeoutMs: 30000 }); }
-  catch (e) { out.innerHTML = `<span class="muted">失败：${escapeHtml(e.message)}</span>`; return; }
+  catch (e) { if (ver === currentModuleVer()) out.innerHTML = `<span class="muted">失败：${escapeHtml(e.message)}</span>`; return; }
   finally { wgPinging = false; }
+  if (ver !== currentModuleVer()) return;
   if (!r.ok) { out.innerHTML = `<span class="muted">${escapeHtml(r.error || '失败')}</span>`; return; }
   if (!r.peers.length) { out.innerHTML = '<span class="muted">没有 peer</span>'; return; }
   out.innerHTML = `
@@ -1643,16 +1627,10 @@ window.wgPingPeers = async () => {
     <p class="small muted" style="margin-top:8px">最高 RTT 明显高于平均值时，远程桌面更容易短暂停住；这是链路抖动，不是内网主机慢。</p>`;
 };
 
-// 📥 从客户端 .conf 文本导入 peer（提取 pubkey + IP）
+// 📥 从客户端 .conf 文本导入 peer（提取 PublicKey + IP）
 window.wgImportPeer = async () => {
   const text = $('#import-conf').value;
   if (!text.trim()) { toast('请先粘贴 .conf 内容', 'warn'); return; }
-  // 解析 PublicKey + Address (= 客户端 IP, 服务端要把它做 AllowedIPs)
-  // 优先 [Peer] 块的 PublicKey（那是服务端公钥 — 不对！要客户端 pubkey）
-  // 客户端 .conf 里 [Interface] 块只有 PrivateKey，没有客户端自己 PublicKey
-  // 所以正确做法：让用户额外粘贴一份服务端要装的 [Peer] 块（即把 PrivateKey 派生成 PublicKey）
-  // 这里实现：从 [Interface] 提取 PrivateKey + Address，浏览器 alert "请用 wg 工具算出 pubkey"，或如果用户直接粘了一个独立的 [Peer] 块则用那个
-  // 实际更简单：粘贴的内容里如果有 "PublicKey = xxx" 则直接用；否则告诉用户
   let pubMatch = text.match(/^\s*PublicKey\s*=\s*([A-Za-z0-9+/]{42,44}=?)\s*$/m);
   let ipMatch = text.match(/^\s*(?:Address|AllowedIPs)\s*=\s*(10\.10\.0\.\d+)(?:\/32)?/m);
   let pskMatch = text.match(/^\s*PresharedKey\s*=\s*([A-Za-z0-9+/]{42,44}=?)\s*$/m);
@@ -1666,8 +1644,7 @@ window.wgImportPeer = async () => {
     ...(pskMatch ? { psk: pskMatch[1] } : {}),
   });
   if (r.ok) {
-    toast(`✓ 导入 ${r.name} → ${r.ip}`, 'ok');   // R105: toast 内部已 escapeHtml，二次转义会显示 &amp;
-    // R106: await 期间切走模块则输入框为 null
+    toast(`✓ 导入 ${r.name} → ${r.ip}`, 'ok');
     const conf = $('#import-conf'), nm = $('#import-name');
     if (conf) conf.value = '';
     if (nm) nm.value = '';
@@ -1677,21 +1654,6 @@ window.wgImportPeer = async () => {
   }
 };
 
-// 🔑 PSK 开关
-window.wgTogglePsk = async (pubkey, op) => {
-  const verb = op === 'add' ? '添加' : '移除';
-  if (!confirm(`${verb} PSK？\n\n${op === 'add' ? '⚠️ 添加后客户端也必须配置 PresharedKey，否则握手会失败' : '移除即生效，无需客户端改动'}`)) return;
-  const r = await api('wg_toggle_psk', { pubkey, op });
-  if (r.ok) {
-    if (op === 'add') {
-      prompt('客户端 [Peer] 块需添加这一行（已复制到提示框）：', 'PresharedKey = ' + r.psk);
-    }
-    toast(`✓ PSK 已${verb}`, 'ok');
-    reloadModuleAfter('wg', 500);
-  } else {
-    toast('错误: ' + r.error, 'err');
-  }
-};
 window.wgDelPeer = async (pubkey) => {
   if (!confirm('删除这个 peer？')) return;
   const r = await api('wg_del_peer', { pubkey });
@@ -1702,8 +1664,7 @@ window.wgRestart = async () => {
   toast('正在重启 WG...', 'warn');
   await api('wg_restart');
   toast('✓ 重启已提交', 'ok');
-  // R104: 后端 down/sleep/up 整段后台化后响应秒回，up.sh 约在 +1s 才开跑
-  // → 刷新延迟 1500 加到 4000，避免读到"接口还没起来"的中间态
+  // 后端 down/sleep/up 异步执行，延时 4s 刷新以等待接口重建完成
   reloadModuleAfter('wg', 4000);
 };
 window.wgOptimize = async () => {
@@ -1714,24 +1675,28 @@ window.wgOptimize = async () => {
   toast(`✓ 已优化：MTU ${r.mtu || '-'}，队列 ${r.tx_queue_len || '-'}，Keepalive 缺失 ${r.keepalive_missing || 0}`, 'ok', 5000);
   reloadModuleAfter('wg', 800);
 };
-// R188: reveal 乱序守卫（R167 序号族的漏网站点）— 同一按钮两次点击可携带
-// 不同 reveal 参数（先【确定】明文、再【取消】脱敏），HTTP 响应乱序返回时
-// 明文私钥的慢响应会盖掉用户最后选择的脱敏版，一直挂在屏上（node 提取真
-// 函数乱序复现）。ddnsViewCfg / crashViewCfg 同族同修
-let _wgConfSeq = 0;
-window.wgViewConf = async () => {
-  // 默认隐藏私钥；如果用户明确需要 → 二次确认
-  let params = {};
-  if (confirm('显示完整 wg0.conf（含服务端私钥 / peer PSK）？\n\n点【取消】= 仅显示脱敏版本（PrivateKey / PresharedKey = [REDACTED]）。\n点【确定】= 显示明文密钥（不要复制到不可信渠道）。')) {
-    params = { reveal: 'YES_SHOW_PRIVKEY' };
-  }
-  const seq = ++_wgConfSeq;
-  const r = await api('wg_view_conf', params);
-  if (seq !== _wgConfSeq) return;   // 已有更新的一次点击，本响应作废
-  const out = $('#wg-conf-out');   // R106: await 期间切走模块则为 null
+// 按序号与模块版本守卫只读预览，避免并发请求乱序覆盖（如明文响应覆盖脱敏响应）
+const _viewSeq = Object.create(null);
+async function viewConfigOutput({ key, action, params = {}, outSel, format }) {
+  const ver = currentModuleVer();
+  const seq = (_viewSeq[key] = (_viewSeq[key] || 0) + 1);
+  const r = await api(action, params);
+  if (seq !== _viewSeq[key] || ver !== currentModuleVer()) return;
+  const out = $(outSel);
   if (!out) return;
   out.classList.remove('hidden');
-  out.textContent = (r.redacted ? '⚠️ 私钥/PSK 已脱敏\n\n' : '') + (r.conf || '(空)');
+  out.textContent = format(r);
+}
+
+window.wgViewConf = () => {
+  const reveal = confirm('显示完整 wg0.conf（含服务端私钥 / peer PSK）？\n\n点【取消】= 仅显示脱敏版本（PrivateKey / PresharedKey = [REDACTED]）。\n点【确定】= 显示明文密钥（不要复制到不可信渠道）。');
+  return viewConfigOutput({
+    key: 'wg',
+    action: 'wg_view_conf',
+    params: reveal ? { reveal: 'YES_SHOW_PRIVKEY' } : {},
+    outSel: '#wg-conf-out',
+    format: r => (r.redacted ? '⚠️ 私钥/PSK 已脱敏\n\n' : '') + (r.conf || '(空)'),
+  });
 };
 
 // ============ 模块: DDNS ============
@@ -1740,9 +1705,9 @@ MODULES.ddns = async () => {
   const ddnsForce = window._ddnsForce ? '1' : '';
   window._ddnsForce = 0;
   $('#content').innerHTML = `<h1>🌍 DDNS (dual-ddns) <span class="right"><button class="ghost icon-only" onclick="window._ddnsForce=1;loadModule('ddns')" title="刷新">↻</button></span></h1>
-    <div id="ddns-body"><div class="loading"><span class="spinner"></span></div></div>`;
+    <div id="ddns-body">${loadingHtml('')}</div>`;
   const d = await api('ddns_get', ddnsForce ? { _force: '1' } : {});
-  if (mver !== currentModuleVer()) return;   // R105: 请求期间已切走，#ddns-body 已不存在
+  if (mver !== currentModuleVer()) return;
   const domains = Array.isArray(d.domains) ? d.domains : [];
   const roleText = (dm) => {
     if (dm.role === 'wan1') return '固定 WAN1';
@@ -1750,10 +1715,11 @@ MODULES.ddns = async () => {
     return d.failover ? '跟随，当前 WAN2' : '跟随 WAN1';
   };
   $('#ddns-body').innerHTML = `
+    ${d.installed === false ? '<div class="hint warn" style="margin-bottom:12px">未检测到 <code>/data/usr/optimize/dual-ddns.sh</code>（可选 Cloudflare 双线 DDNS 脚本）。</div>' : ''}
     <div class="grid">
-      <div class="stat ${d.running ? 'green' : 'red'}">
+      <div class="stat ${d.installed === false ? '' : (d.running ? 'green' : 'red')}">
         <div class="label">定时任务</div>
-        <div class="value">${d.running ? '● 每分钟' : '○ 未注册'}</div>
+        <div class="value">${d.installed === false ? '未安装' : (d.running ? '● 每分钟' : '○ 未注册')}</div>
         <div class="sub">${d.failover ? '主域名已切到 WAN2' : '主域名跟随 WAN1'}</div>
       </div>
       <div class="stat">
@@ -1828,17 +1794,12 @@ window.ddnsDelDomain = async (dom) => {
   if (r.ok) loadModule('ddns');
 };
 
-// R188: reveal 乱序守卫 — wgViewConf 同族（明文 token 慢响应盖掉脱敏版）
-let _ddnsCfgSeq = 0;
-window.ddnsViewCfg = async () => {
-  const seq = ++_ddnsCfgSeq;
-  const r = await api('ddns_view_cfg');
-  if (seq !== _ddnsCfgSeq) return;
-  const out = $('#ddns-cfg-out');   // R106: await 期间切走模块则为 null
-  if (!out) return;
-  out.classList.remove('hidden');
-  out.textContent = r.conf || '(空)';
-};
+window.ddnsViewCfg = () => viewConfigOutput({
+  key: 'ddns',
+  action: 'ddns_view_cfg',
+  outSel: '#ddns-cfg-out',
+  format: r => r.conf || '(空)',
+});
 
 window.ddnsRestart = async () => {
   toast('正在更新 Cloudflare...', 'warn');
@@ -1869,7 +1830,7 @@ MODULES.crash = async () => {
         <button class="ghost icon-only" onclick="window._crashForce=1;loadModule('crash')" title="刷新">↻</button>
       </span>
     </h1>
-    <div id="crash-root"><div class="loading"><span class="spinner"></span>正在检测 ShellCrash 状态…</div></div>
+    <div id="crash-root">${loadingHtml('正在检测 ShellCrash 状态…')}</div>
   `;
 
   const status = await api('crash_get', crashForce ? { _force: '1' } : {});
@@ -1944,6 +1905,8 @@ MODULES.crash = async () => {
   };
   const onOff = (v) => (v === 'ON' || v === '已开启') ? 'ON' : 'OFF';
   const dbLabel = (v) => v ? escapeHtml(v) : '<span class="muted">未启用</span>';
+  const scSelect = (id, label, opts, cur) => `<div class="form-field"><label>${label}</label><select id="${id}">${opts.map(([val, text]) => `<option value="${escapeHtml(val)}" ${cur === val ? 'selected' : ''}>${escapeHtml(text)}</option>`).join('')}</select></div>`;
+  const scInput = (id, label, val, attrs = '') => `<div class="form-field"><label>${label}</label><input id="${id}" ${attrs} value="${escapeHtml(val)}"></div>`;
 
   $('#crash-root').innerHTML = `
     <div class="sub-tabs" id="crash-tabs">
@@ -1986,11 +1949,11 @@ MODULES.crash = async () => {
           <a class="btn ghost" href="${escapeHtml(uiHref)}" target="_blank" rel="noopener">🪟 打开原版面板</a>
           <button class="ghost" onclick="crashViewCfg()" style="margin-left:auto">📄 查看脱敏 cfg</button>
         </div>
-        <div id="crash-runtime" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)"><div class="loading"><span class="spinner"></span>拉取运行时…</div></div>
+        <div id="crash-runtime" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">${loadingHtml('拉取运行时…')}</div>
         <pre id="crash-out" class="hidden" style="margin-top:12px;max-height:300px;font-size:12px"></pre>
       </div>
 
-      <div id="crash-proxies"><h2>🌐 节点 / 代理组</h2><div class="loading"><span class="spinner"></span> 拉 Clash API…</div></div>
+      <div id="crash-proxies"><h2>🌐 节点 / 代理组</h2>${loadingHtml('拉 Clash API…')}</div>
     </div>
 
     <div id="crash-pane-subs" class="crash-pane ${t === 'subs' ? '' : 'hidden'}">
@@ -2047,83 +2010,23 @@ MODULES.crash = async () => {
       <h2>⚙️ 代理模式、防火墙与端口参数</h2>
       <div class="card">
         <div class="form-grid">
-          <div class="form-field">
-            <label>重定向模式 (redir_mod)</label>
-            <select id="sc-fw-redir">
-              ${['Redir模式', '混合模式', 'Tproxy模式', 'Tun模式', '纯净模式'].map(x => `<option value="${x}" ${modeVal(status.mode) === x || status.mode === x ? 'selected' : ''}>${x}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-field">
-            <label>DNS 模式 (dns_mod)</label>
-            <select id="sc-fw-dns">
-              ${['mix', 'fake-ip', 'redir_host', 'route'].map(x => `<option value="${x}" ${status.dns_mode === x ? 'selected' : ''}>${x}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-field">
-            <label>内核类型 (crashcore)</label>
-            <select id="sc-fw-core">
-              ${['meta', 'mihomo', 'singbox', 'singboxr', 'clash'].map(x => `<option value="${x}" ${(status.crashcore || ver.core) === x ? 'selected' : ''}>${x}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-field">
-            <label>IPv6 透明代理 (ipv6_redir)</label>
-            <select id="sc-fw-v6">
-              <option value="OFF" ${onOff(status.ipv6_redir) === 'OFF' ? 'selected' : ''}>OFF（关闭）</option>
-              <option value="ON" ${onOff(status.ipv6_redir) === 'ON' ? 'selected' : ''}>ON（开启）</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label>CN IP 绕过内核 (cn_ip_route)</label>
-            <select id="sc-fw-cn">
-              <option value="ON" ${onOff(status.cn_ip_route || 'ON') === 'ON' ? 'selected' : ''}>ON（国内直连不进内核，推荐）</option>
-              <option value="OFF" ${onOff(status.cn_ip_route || 'ON') === 'OFF' ? 'selected' : ''}>OFF</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label>屏蔽 QUIC / UDP 443 (quic_rj)</label>
-            <select id="sc-fw-quic">
-              <option value="ON" ${onOff(status.quic_rj) === 'ON' ? 'selected' : ''}>ON（防止油管/网页走丢包 UDP）</option>
-              <option value="OFF" ${onOff(status.quic_rj) === 'OFF' ? 'selected' : ''}>OFF</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label>仅代理常用端口 (common_ports)</label>
-            <select id="sc-fw-cports">
-              <option value="ON" ${onOff(status.common_ports) === 'ON' ? 'selected' : ''}>ON（省资源，BT/P2P 不进内核）</option>
-              <option value="OFF" ${onOff(status.common_ports) === 'OFF' ? 'selected' : ''}>OFF（全端口转发）</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label>跳过证书校验 (skip_cert)</label>
-            <select id="sc-fw-scert">
-              <option value="OFF" ${onOff(status.skip_cert) === 'OFF' ? 'selected' : ''}>OFF</option>
-              <option value="ON" ${onOff(status.skip_cert) === 'ON' ? 'selected' : ''}>ON</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label>面板控制端口 (db_port)</label>
-            <input id="sc-fw-dbp" type="number" value="${escapeHtml(status.db_port || (ver.ports && ver.ports.db) || '9999')}">
-          </div>
-          <div class="form-field">
-            <label>混合代理端口 (mix_port)</label>
-            <input id="sc-fw-mp" type="number" value="${escapeHtml(status.mix_port || (ver.ports && ver.ports.mix) || '7890')}">
-          </div>
-          <div class="form-field">
-            <label>Redir 端口 (redir_port)</label>
-            <input id="sc-fw-rp" type="number" value="${escapeHtml(status.redir_port || (ver.ports && ver.ports.redir) || '7892')}">
-          </div>
-          <div class="form-field">
-            <label>DNS 监听端口 (dns_port)</label>
-            <input id="sc-fw-dp" type="number" value="${escapeHtml(status.dns_port || (ver.ports && ver.ports.dns) || '1053')}">
-          </div>
+          ${scSelect('sc-fw-redir', '重定向模式 (redir_mod)', ['Redir模式', '混合模式', 'Tproxy模式', 'Tun模式', '纯净模式'].map(x => [x, x]), modeVal(status.mode))}
+          ${scSelect('sc-fw-dns', 'DNS 模式 (dns_mod)', ['mix', 'fake-ip', 'redir_host', 'route'].map(x => [x, x]), status.dns_mode)}
+          ${scSelect('sc-fw-core', '内核类型 (crashcore)', ['meta', 'mihomo', 'singbox', 'singboxr', 'clash'].map(x => [x, x]), status.crashcore || ver.core)}
+          ${scSelect('sc-fw-v6', 'IPv6 透明代理 (ipv6_redir)', [['OFF', 'OFF（关闭）'], ['ON', 'ON（开启）']], onOff(status.ipv6_redir))}
+          ${scSelect('sc-fw-cn', 'CN IP 绕过内核 (cn_ip_route)', [['ON', 'ON（国内直连不进内核，推荐）'], ['OFF', 'OFF']], onOff(status.cn_ip_route || 'ON'))}
+          ${scSelect('sc-fw-quic', '屏蔽 QUIC / UDP 443 (quic_rj)', [['ON', 'ON（防止油管/网页走丢包 UDP）'], ['OFF', 'OFF']], onOff(status.quic_rj))}
+          ${scSelect('sc-fw-cports', '仅代理常用端口 (common_ports)', [['ON', 'ON（省资源，BT/P2P 不进内核）'], ['OFF', 'OFF（全端口转发）']], onOff(status.common_ports))}
+          ${scSelect('sc-fw-scert', '跳过证书校验 (skip_cert)', [['OFF', 'OFF'], ['ON', 'ON']], onOff(status.skip_cert))}
+          ${scInput('sc-fw-dbp', '面板控制端口 (db_port)', status.db_port || (ver.ports && ver.ports.db) || '9999', 'type="number"')}
+          ${scInput('sc-fw-mp', '混合代理端口 (mix_port)', status.mix_port || (ver.ports && ver.ports.mix) || '7890', 'type="number"')}
+          ${scInput('sc-fw-rp', 'Redir 端口 (redir_port)', status.redir_port || (ver.ports && ver.ports.redir) || '7892', 'type="number"')}
+          ${scInput('sc-fw-dp', 'DNS 监听端口 (dns_port)', status.dns_port || (ver.ports && ver.ports.dns) || '1053', 'type="number"')}
           <div class="form-field">
             <label>Clash API 密钥 (secret，留空不改)</label>
             <input id="sc-fw-sec" type="password" placeholder="留空保持不变；填 __CLEAR__ 清空">
           </div>
-          <div class="form-field">
-            <label>DNS Fallback (dns_fallback)</label>
-            <input id="sc-fw-dfb" value="${escapeHtml(status.dns_fallback || 'https://cloudflare-dns.com/dns-query')}">
-          </div>
+          ${scInput('sc-fw-dfb', 'DNS Fallback (dns_fallback)', status.dns_fallback || 'https://cloudflare-dns.com/dns-query')}
         </div>
         <div class="row" style="margin-top:14px;gap:8px;flex-wrap:wrap">
           <button class="green" onclick="crashFwSave(true)">💾 保存并重启内核</button>
@@ -2257,25 +2160,15 @@ window.crashInstallStart = async () => {
   crashInstallPoll(true);
 };
 
-window.crashInstallPoll = async (follow = false) => {
-  const ver = currentModuleVer();
-  const out = $('#crash-inst-log');
-  if (!out) return;
-  out.classList.remove('hidden');
-  try {
-    const r = await api('crash_install_log');
-    if (ver !== currentModuleVer()) return;
-    out.textContent = r.log || '(暂无日志)';
-    if (follow && r.running) {
-      setTimeout(() => { if (ver === currentModuleVer()) crashInstallPoll(true); }, 2000);
-    } else if (follow) {
-      toast('安装流程已结束', 'ok');
-      reloadModuleAfter('crash', 1200);
-    }
-  } catch (e) {
-    out.textContent = '日志拉取失败：' + e.message;
-  }
-};
+window.crashInstallPoll = (follow = false) => pollLog({
+  key: 'crash-inst',
+  elSel: '#crash-inst-log',
+  action: 'crash_install_log',
+  interval: 2000,
+  follow,
+  emptyText: '(暂无日志)',
+  onDone: () => { toast('安装流程已结束', 'ok'); reloadModuleAfter('crash', 1200); },
+});
 
 window.crashUninstall = async () => {
   const txt = prompt('危险操作！请输入 YES 确认彻底卸载 ShellCrash：');
@@ -2321,11 +2214,12 @@ window.crashFwSave = async (restart) => {
 };
 
 window.crashLoadMacList = async () => {
+  const ver = currentModuleVer();
   const ta = $('#sc-mac-list');
   const sel = $('#sc-mac-type');
   if (!ta || !sel) return;
   const r = await api('crash_mac_get').catch(() => null);
-  if (!r) return;
+  if (!r || ver !== currentModuleVer()) return;
   sel.value = r.macfilter_type === '白名单' ? '白名单' : '黑名单';
   ta.value = (r.macs || []).join('\n');
 };
@@ -2339,6 +2233,7 @@ window.crashSaveMacList = async () => {
 };
 
 window.crashLoadFile = async (target) => {
+  const ver = currentModuleVer();
   _crashState.fileTarget = target;
   $$('[data-scfile]').forEach(b => b.classList.toggle('active', b.dataset.scfile === target));
   const ed = $('#sc-file-editor');
@@ -2349,6 +2244,7 @@ window.crashLoadFile = async (target) => {
   meta.textContent = '加载中…';
   if (target === 'corelog') {
     const r = await api('crash_core_logs').catch(e => ({ log: '加载失败: ' + e.message }));
+    if (ver !== currentModuleVer()) return;
     meta.textContent = 'CrashCore 运行时最近日志（只读）';
     ed.value = r.log || '(空)';
     ed.readOnly = true;
@@ -2356,6 +2252,7 @@ window.crashLoadFile = async (target) => {
     return;
   }
   const r = await api('crash_file_get', { target }).catch(e => ({ ok: false, error: e.message }));
+  if (ver !== currentModuleVer()) return;
   if (!r.ok) { meta.textContent = '加载失败: ' + (r.error || '?'); return; }
   meta.textContent = `路径: ${r.path} · 大小: ${r.size} bytes${target === 'cfg' ? '（敏感字段已脱敏，只读）' : ''}`;
   ed.value = r.content || '';
@@ -2382,10 +2279,11 @@ window.crashPresetPublicDns = async () => {
 };
 
 window.crashLoadRuntime = async () => {
+  const ver = currentModuleVer();
   const el = $('#crash-runtime');
   if (!el) return;
   const v = await api('crash_proxy_get', { path: '/version' }).catch(() => ({}));
-  if (!$('#crash-runtime')) return;
+  if (ver !== currentModuleVer() || !$('#crash-runtime')) return;
   el.innerHTML = `
     <div class="row" style="gap:18px;flex-wrap:wrap;align-items:center">
       <div><span class="muted small">核版本</span> <strong>${escapeHtml(v.version || '?')}</strong></div>
@@ -2430,22 +2328,18 @@ window.crashRunTask = async (tid) => {
   }
 };
 
-let _crashTaskLogSeq = 0;
-window.crashTaskLog = async (defaultTid, follow = false) => {
+window.crashTaskLog = (defaultTid, follow = false) => {
   const tid = follow ? String(defaultTid) : prompt('查看哪个任务的日志？(104/105/107/111/112/113/121)', defaultTid);
   if (!tid) return;
-  const ver = currentModuleVer();
-  const seq = ++_crashTaskLogSeq;
-  const r = await api('crash_task_log', { task_id: tid });
-  if (seq !== _crashTaskLogSeq || ver !== currentModuleVer()) return;
-  if (r.error) { toast('错误: ' + r.error, 'err'); return; }
-  const out = $('#crash-task-log');
-  if (!out) return;
-  out.classList.remove('hidden');
-  out.textContent = r.log || '(无)';
-  if (follow && r.running) {
-    setTimeout(() => { if (ver === currentModuleVer()) crashTaskLog(tid, true); }, 2000);
-  }
+  return pollLog({
+    key: 'crash-task',
+    elSel: '#crash-task-log',
+    action: 'crash_task_log',
+    params: { task_id: tid },
+    interval: 2000,
+    follow,
+    emptyText: '(无)',
+  });
 };
 
 window.crashCronAdd = async () => {
@@ -2488,8 +2382,7 @@ window.crashAction = async (act) => {
 
 window.crashSubCopyUrl = (name) => {
   const url = (window._crashSubs || {})[name];
-  if (!url) return;
-  copyText(url).then(ok => toast(ok ? `✓ 已复制 ${name} 的 URL` : '复制失败（浏览器限制）', ok ? 'ok' : 'err'));
+  if (url) copyWithToast(url, `✓ 已复制 ${name} 的 URL`);
 };
 
 let crashSyncPending = false;
@@ -2540,27 +2433,23 @@ window.crashSubUpdate = async () => {
   if (r.ok) { crashSyncPending = true; crashSubUpdateLog(true); }
 };
 
-window.crashSubUpdateLog = async (follow = false) => {
-  const ver = currentModuleVer();
+window.crashSubUpdateLog = (follow = false) => {
   const out = $('#crash-sub-log');
-  if (!out) return;
-  out.classList.remove('hidden');
-  out.textContent = '加载…';
-  try {
-    const r = await api('crash_sub_update_log');
-    if (ver !== currentModuleVer()) return;
-    out.textContent = r.log || '(无)';
-    if (follow && r.running) {
-      setTimeout(() => { if (ver === currentModuleVer()) crashSubUpdateLog(true); }, 2500);
-    } else if (follow) {
+  if (out) { out.classList.remove('hidden'); out.textContent = '加载…'; }
+  return pollLog({
+    key: 'crash-sub',
+    elSel: '#crash-sub-log',
+    action: 'crash_sub_update_log',
+    interval: 2500,
+    follow,
+    emptyText: '(无)',
+    onDone: async (ver) => {
       crashSyncPending = false;
       refreshCrashProviderStatus(ver);
       const parsed = await api('crash_proxy_get', { path: '/proxies' }).catch(() => null);
       if (parsed && ver === currentModuleVer()) renderCrashProxiesFromRaw(parsed);
-    }
-  } catch (e) {
-    out.textContent = '加载失败：' + e.message;
-  }
+    },
+  });
 };
 
 window.crashRulesetSet = async () => {
@@ -2665,15 +2554,15 @@ window.crashProxyDelay = async (node, btn) => {
   }
 };
 
-window.crashViewCfg = async () => {
+window.crashViewCfg = () => {
   const reveal = confirm('查看完整 cfg？\n\n【确定】= 含 mi_autoSSH_pwd / 订阅 token 明文（敏感）\n【取消】= 仅脱敏版');
-  const seq = ++_crashOutSeq;
-  const r = await api('crash_view_cfg', reveal ? { reveal: 'YES_SHOW_SECRETS' } : {});
-  if (seq !== _crashOutSeq) return;
-  const out = $('#crash-out');
-  if (!out) return;
-  out.classList.remove('hidden');
-  out.textContent = (r.redacted ? '⚠️ 密码/token 已脱敏\n\n' : '') + (r.conf || '(空)');
+  return viewConfigOutput({
+    key: 'crash-cfg',
+    action: 'crash_view_cfg',
+    params: reveal ? { reveal: 'YES_SHOW_SECRETS' } : {},
+    outSel: '#crash-out',
+    format: r => (r.redacted ? '⚠️ 密码/token 已脱敏\n\n' : '') + (r.conf || '(空)'),
+  });
 };
 
 // ============ 模块: 小米中枢网关 Tier-2 runc 拆包省资源 ============
@@ -2772,25 +2661,15 @@ window.mihubAction = async (act) => {
   mihubPollLog(true);
 };
 
-window.mihubPollLog = async (follow = false) => {
-  const ver = currentModuleVer();
-  const out = $('#mihub-log');
-  if (!out) return;
-  out.classList.remove('hidden');
-  try {
-    const r = await api('mihub_action_log');
-    if (ver !== currentModuleVer()) return;
-    out.textContent = r.log || '(暂无日志)';
-    if (follow && r.running) {
-      setTimeout(() => { if (ver === currentModuleVer()) mihubPollLog(true); }, 2000);
-    } else if (follow) {
-      toast('✓ 中枢操作完成', 'ok');
-      reloadModuleAfter('mihub', 1000);
-    }
-  } catch (e) {
-    out.textContent = '日志拉取失败：' + e.message;
-  }
-};
+window.mihubPollLog = (follow = false) => pollLog({
+  key: 'mihub-log',
+  elSel: '#mihub-log',
+  action: 'mihub_action_log',
+  interval: 2000,
+  follow,
+  emptyText: '(暂无日志)',
+  onDone: () => { toast('✓ 中枢操作完成', 'ok'); reloadModuleAfter('mihub', 1000); },
+});
 
 // ============ 模块: 日志 ============
 MODULES.logs = async () => {
@@ -2825,19 +2704,7 @@ window.logsLoad = async () => {
   const out = $('#log-out');
   if (!out) return;
   if (!out.textContent || out.textContent.startsWith('点击')) out.textContent = '加载中...';
-  // R167: 切源/改过滤竞态 — 本函数被 3s 流式 poller 帧与【查看】按钮两路并发
-  // 调用，HTTP 响应可乱序返回：旧日志源的慢响应会把刚渲染好的新源内容整块
-  // 覆盖（下拉框选着 mwan3、<pre> 里却是 syslog），流式关闭时更是无下一帧
-  // 自愈，错误内容一直挂着（node 提取真函数乱序复现）。src/grep 是进函数时
-  // 的快照，返回后与当前选择不一致即丢弃本帧（trafficDrawChart R166 同思想）；
-  // 失败分支同守卫 — 旧源的超时/失败不该冒充当前源报错，更不该把健康的
-  // 新源流式给关掉
-  // R295: 模块重入守卫（R294 procsReload 同族漏网）— stale() 拿**当前 DOM**
-  // 的下拉/过滤值比对，logs→logs 重入（nav 再点 / R 键）后新实例是默认值
-  // syslog + 空过滤：旧实例恰为默认参数的在飞请求比对恒「不陈旧」，其 15s
-  // 超时 catch 会把新实例刚勾上的流式 checkbox 关掉 + Poller.stop 杀死新
-  // poller（out 是旧分离节点写了无害，checkbox 却是按同名 ID 重查的新元素）。
-  // 同实例内流式 3s 帧 ver 恒等不受影响
+  // 比对请求发起时的模块版本与日志源/过滤快照，防止切页重入或快速切源时的慢响应覆盖当前视图
   const mver = currentModuleVer();
   const stale = () => src !== ($('#log-src')?.value) || grep !== ($('#log-grep')?.value);
   try {
@@ -2846,8 +2713,7 @@ window.logsLoad = async () => {
     if (stale()) return;
     if (out) {
       const next = r.log || '(无内容)';
-      // 无变化短路：流式 3s 轮询时 dmesg 大多数 tick 是原文，
-      // 不重设 textContent 就不触发 200 行 <pre> 的重排/重绘
+      // 内容未变化时跳过写入，避免 3s 流式轮询反复重排长文本
       if (out.textContent !== next) {
         const wasAtBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 30;
         const isStream = $('#log-stream')?.checked;
@@ -2856,7 +2722,7 @@ window.logsLoad = async () => {
       }
     }
   } catch (e) {
-    if (mver !== currentModuleVer()) return;   // R295: 旧实例超时不得关新实例流式
+    if (mver !== currentModuleVer()) return;
     if (stale()) return;
     // 真实失败要告诉用户，并自动停掉流式（防它在背后无声循环 401）
     if (out) out.textContent = '加载失败：' + e.message + '\n\n(stream 模式已自动关闭)';
@@ -2875,15 +2741,7 @@ window.logsToggleStream = () => {
 };
 
 // ============ 模块: 流量审计（防盗用）============
-let trafficState = { lastSnap: null, lastRates: null, rateCardsBuilt: false, history: [], lastChartAt: 0 };
-
-// innerHTML 无操作短路：相同字符串不写，避免每 3 秒视觉闪烁
-function setHTMLIfChanged(el, html) {
-  if (!el) return;
-  if (el._lastHTML === html) return;
-  el._lastHTML = html;
-  el.innerHTML = html;
-}
+let trafficState = { lastSnap: null, lastRates: null, rateCardsBuilt: false, lastChartAt: 0 };
 
 MODULES.traffic = async () => {
   const ver = currentModuleVer();
@@ -2894,15 +2752,15 @@ MODULES.traffic = async () => {
     <div class="hint">实时监控双 WAN 上下行 + 设备级连接数 + 异常告警，防止设备被盗用流量。</div>
 
     <h2>📡 接口实时速率</h2>
-    <div id="traffic-rate"><div class="loading"><span class="spinner"></span>采样中...</div></div>
+    <div id="traffic-rate">${loadingHtml('采样中...')}</div>
 
     <h2>📈 历史曲线 <span class="muted small">采样间隔 3s · 最多 1 小时</span></h2>
     <div class="card">
       <div class="row" style="margin-bottom:8px">
         <span class="small">接口:</span>
         <div class="btn-group" id="traffic-iface-switch">
-          <button class="active" data-iface="pppoe-wan">WAN1</button>
-          <button data-iface="pppoe-wan_2">WAN2</button>
+          <button class="active" data-iface="wan">WAN1</button>
+          <button data-iface="wan_2">WAN2</button>
           <button data-iface="wg0">wg0</button>
           <button data-iface="br-lan">br-lan</button>
         </div>
@@ -2928,7 +2786,7 @@ MODULES.traffic = async () => {
     <div id="traffic-ports" class="card"><span class="muted">加载中...</span></div>
   `;
 
-  trafficState.currentIface = 'pppoe-wan';
+  trafficState.currentIface = 'wan';
   trafficState.range = 60;
   // 模块重入：重置 DOM 缓存（旧节点已销毁，缓存的 _lastHTML 也失效）
   trafficState.rateCardsBuilt = false;
@@ -2968,30 +2826,30 @@ MODULES.traffic = async () => {
 };
 
 async function trafficDrawChart() {
-  const iface = trafficState.currentIface || 'pppoe-wan';
+  const ver = currentModuleVer();
+  const iface = trafficState.currentIface || 'wan';
   const range = trafficState.range || 60;
   const el = $('#traffic-chart');
   if (!el) return;
   try {
     const r = await api('traffic_history', { iface });
-    // R166: await 期间用户切了接口/时间范围 — 本函数被 6s poller 帧和接口/
-    // range 按钮两路并发调用，HTTP 响应可乱序返回（不同 keep-alive 连接 +
-    // CGI 调度），旧接口的慢响应会把刚渲染好的新接口曲线整块覆盖：按钮
-    // 高亮 wg0、曲线却是 WAN1 的数据，且一直挂到下一个 6s 帧才自愈
-    // （node 提取真函数乱序复现）。参数是进函数时的快照，返回后与当前
-    // 选择不一致即丢弃本帧 — 最新调用自然携带正确参数完成渲染
-    if (iface !== (trafficState.currentIface || 'pppoe-wan') || range !== (trafficState.range || 60)) return;
+    // 比对参数与模块版本快照，丢弃接口/时间范围切换后的乱序响应
+    if (ver !== currentModuleVer() || iface !== (trafficState.currentIface || 'wan') || range !== (trafficState.range || 60)) return;
     let pts = r.points || [];
-    if (pts.length < 2) { el.innerHTML = '<div class="loading">收集数据中（需要至少 2 个采样点）...</div>'; return; }
+    if (pts.length < 2) { setHTMLIfChanged(el, '<div class="loading">收集数据中（需要至少 2 个采样点）...</div>'); return; }
     // 时间范围过滤
     const cutoff = Math.floor(Date.now()/1000) - range;
     pts = pts.filter(p => p.ts >= cutoff);
-    if (pts.length < 2) { el.innerHTML = '<div class="loading">该时间范围数据不足，等收集中...</div>'; return; }
+    if (pts.length < 2) { setHTMLIfChanged(el, '<div class="loading">该时间范围数据不足，等收集中...</div>'); return; }
     // SVG 折线图
     const W = el.clientWidth || 800, H = 200;
     const padL = 50, padR = 12, padT = 12, padB = 24;
     const innerW = W - padL - padR, innerH = H - padT - padB;
-    const maxRate = Math.max(...pts.flatMap(p => [p.rx_bps, p.tx_bps]), 1);
+    let maxRate = 1;
+    for (const p of pts) {
+      if (p.rx_bps > maxRate) maxRate = p.rx_bps;
+      if (p.tx_bps > maxRate) maxRate = p.tx_bps;
+    }
     const minTs = pts[0].ts, maxTs = pts[pts.length-1].ts;
     const spanTs = Math.max(maxTs - minTs, 1);
     const x = (ts) => padL + (ts - minTs) / spanTs * innerW;
@@ -3017,9 +2875,8 @@ async function trafficDrawChart() {
         onmouseout="this.setAttribute('r','6');this.style.fill='transparent';this.parentElement.querySelector('.hover-tip').setAttribute('opacity','0')"></circle>
     `).join('');
 
-    // R256: 全部颜色走 CSS 变量（style 内联，presentation attribute 不吃 var()）。
-    // 旧硬编码是 R76 亮暗主题前的暗色调：亮色主题下曲线 #4ade80/#2dd4bf 白卡上
-    // 仅 1.7:1/1.9:1、hover 读数 #e2e8f0 仅 1.24:1 不可读、网格/图例框全是暗值
+    // 图形与图例使用 inline style 绑定 CSS 变量（SVG presentation 属性不支持 var()），保证亮暗主题可读性
+    el._lastHTML = null;
     el.innerHTML = `<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
       ${ticks}
       <path d="${path('rx_bps')} L ${x(pts[pts.length-1].ts).toFixed(0)},${H-padB} L ${x(pts[0].ts).toFixed(0)},${H-padB} Z" style="fill:var(--green-bg)" stroke="none"/>
@@ -3061,18 +2918,7 @@ async function trafficLoad() {
     let rates = trafficState.lastRates || {};
     if (trafficState.lastSnap) {
       const dt = snap.ts - trafficState.lastSnap.ts;
-      // R216: 采样会话断裂守卫 — updateDashRate 的 R215 同族，traffic 页漏网
-      // （R215 全页扫记「仅 updateDashRate 持跨帧基线做除法」，本函数的
-      // trafficState.lastSnap 正是第二处）。隐藏页只 Poller.pauseAll 不清
-      // trafficState，回前台 catch-up 帧 dt = 整段隐藏时长：① 该帧速率
-      // = (cur-prev)/dt 是跨任意久摊薄的平均值，挂在「接口实时速率」标题下
-      // 冒充实时值 3s；② 它还写进 lastRates，若下一帧 dt=0 会被「保留上次
-      // rates」路径二次复活；③ 掉线→重连整段发生在隐藏期时计数器重置的负
-      // delta 被 Math.max 钳成 0，断线期被无声桥接成「↓0·↑0」。在场稳态
-      // dt≈3，busy-lock 跳帧 + 15s 超时最长合法间隙 ~20s ⇒ dt>30 只能是
-      // 隐藏页/系统睡眠/采样长中断（与 R215 同阈值同义）：清 lastRates、
-      // 卡片文案回「采样中...」（与进入首帧同源），本帧只重建基线不显摊薄
-      // 值，下一帧（3s 后）起恢复真实采样。在场路径 dt≤30 逐字节不变
+      // 采样间隔超过 30s 视为页面隐藏/休眠导致的会话断裂：清空速率并只重建基线
       if (dt > 30) {
         trafficState.lastRates = null;
         rates = {};
@@ -3095,22 +2941,16 @@ async function trafficLoad() {
     }
     trafficState.lastSnap = snap;
 
-    // 渲染速率：DOM 建好后只更新 text，不重写 innerHTML（防 3s 闪烁）
+    // 渲染速率：DOM 建好后仅增量更新 textContent，避免每 3 秒闪烁
     const rateRoot = $('#traffic-rate');
     if (Object.keys(rates).length) {
-      // R212: 重建触发从「卡数不等」改成员签名（renderDevsTable/renderPortsTable
-      // 同款 set-sig，本站点是全页唯一按 count 判的）— 等数换员（跨 poll 间隙
-      // 一掉一升：双 WAN failover 风暴恰好如此，Page Visibility 暂停更把间隙
-      // 拉到任意长）时 3===3 永不重建：掉线接口的卡冻结在最后一帧「↓x·↑y」
-      // 活线假象（R209–R211 掉线渲染伪像族，traffic 页速率卡漏网），而真正
-      // 承载 failover 后全部流量的新接口整个无卡。成员不变时 sig 恒等 ⇒
-      // 在线路径重建频率与输出逐字节不变
+      // 按排序后的接口成员签名判断是否需要重建卡片（接口集合变更时及时增删卡片）
       const ifaceSig = snap.ifaces.map(i => i.name).slice().sort().join('|');
       if (!trafficState.rateCardsBuilt || rateRoot._sig !== ifaceSig) {
         rateRoot._sig = ifaceSig;
         rateRoot.innerHTML = `<div class="grid">${
           snap.ifaces.map(i => `<div class="stat" data-iface="${i.name}">
-            <div class="label">${i.name}</div>
+            <div class="label">${i.name === 'wan' ? 'WAN1' : i.name === 'wan_2' ? 'WAN2' : escapeHtml(i.name)}${i.dev && i.dev !== i.name ? ` (${escapeHtml(i.dev)})` : ''}</div>
             <div class="value" style="font-size:16px"><span class="rate-txt">-</span></div>
             <div class="sub">累计 <span class="total-txt">-</span></div>
           </div>`).join('')
@@ -3129,8 +2969,7 @@ async function trafficLoad() {
         if (totEl.textContent  !== totStr)  totEl.textContent  = totStr;
       }
     } else if (!trafficState.rateCardsBuilt) {
-      // 真·首次：第一帧没 lastSnap，显示 loading（只此一次）
-      setHTMLIfChanged(rateRoot, '<div class="loading"><span class="spinner"></span>首次采样（3 秒后显示速率）...</div>');
+      setHTMLIfChanged(rateRoot, loadingHtml('首次采样（3 秒后显示速率）...'));
     }
 
     // 告警
@@ -3141,15 +2980,10 @@ async function trafficLoad() {
          <span class="small muted" style="margin-left:12px">阈值: ${alerts.threshold.conn} 连接 / ${alerts.threshold.mbps} Mbps</span>`;
     setHTMLIfChanged($('#traffic-alerts'), alertHTML);
 
-    // 设备表（行结构 build 一次 + 数值用 textContent 增量更新 → 防 3s 闪烁）
-    // 点击行展开「这台设备在跟谁通信」详情
     renderDevsTable(devs.devices);
-
-    // 端口表（同理）
     renderPortsTable(ports.ports);
   } catch (e) {
-    // 瞬时失败静默跳过本帧，Poller 3s 后重试（与 updateDashRate 口径一致；
-    // 原 clearInterval(trafficState.timer) 是 setInterval 遗留死代码）
+    // 瞬时失败静默跳过本帧，Poller 3s 后重试
   }
 }
 
@@ -3159,9 +2993,7 @@ function renderDevsTable(devices) {
   if (!root) return;
   if (!devices || !devices.length) { setHTMLIfChanged(root, '<span class="muted">无数据</span>'); return; }
 
-  // 用 ip 集合（排序后）当主键判断结构是否变 — 只关心"有谁"，不关心"谁排第几"
-  // 原来用 ordered list 当 sig，bytes 一变 → 名次变 → sig 变 → rebuild → 展开行被销毁
-  // 现在改成 sorted set sig：bytes 变名次变都不 rebuild，展开行得以保留
+  // 使用排序后的 IP 集合签名判断表结构是否变化，排行波动时不重建 DOM 以保留展开详情行
   const sig = devices.map(d => d.ip).slice().sort().join('|');
   if (root._sig !== sig) {
     root._sig = sig;
@@ -3200,13 +3032,7 @@ function renderDevsTable(devices) {
       const bytesStr = fmtBytes(Number(d.bytes) || 0);
       if (cConn && cConn.textContent !== String(conn)) cConn.textContent = String(conn);
       if (cBytes && cBytes.textContent !== bytesStr) cBytes.textContent = bytesStr;
-      // R213: MAC/主机名列同步增量更新 — sig 只含 ip，IP 集不变时原更新循环只碰
-      // conn/bytes，这两列永远冻结在建表帧：① 开机窗口 dhcp.leases 缺席
-      // （R122 记档降级：设备照列、缺 mac/host join）建成全「-」，租约恢复后
-      // 后端已返回真值、页面整个会话仍显示「-」；② DHCP 同 IP 换设备（旧租约
-      // 过期新设备拿同 IP，跨 poll 间隙 IP 集不变）行上挂旧设备 MAC+主机名、
-      // conn/bytes 却是新设备实时数据 — 防盗用审计表把流量归错身份（R212
-      // 镜像颠倒同族）。值不变不写（textContent 比对），稳态零 DOM 写不闪
+      // MAC 与主机名同步增量比对，仅值变化时写 DOM，兼顾租约变更更新与稳态零重绘
       const cMac = row.querySelector('.dev-mac');
       const macStr = d.mac || '-';
       if (cMac && cMac.textContent !== macStr) cMac.textContent = macStr;
@@ -3226,6 +3052,47 @@ function renderDevsTable(devices) {
   }
 }
 
+// 使用末尾空格整词匹配 mark=256 / mark=512，并优先判断双标记混合场景
+function formatWanMark(rawMarks, verbose = false) {
+  const raw = rawMarks || '';
+  const marks = raw.trim();
+  const w1 = raw.includes('mark=256 '), w2 = raw.includes('mark=512 ');
+  if (w1 && w2) return verbose ? '🟢🔵 混合 (mark 256+512)' : '🟢🔵 混合';
+  if (w1) return verbose ? '🟢 WAN1 (mark 256)' : '🟢 WAN1';
+  if (w2) return verbose ? '🔵 WAN2 (mark 512)' : '🔵 WAN2';
+  if (verbose && marks) return `<code class="small">${escapeHtml(marks)}</code>`;
+  return '<span class="muted">未识别</span>';
+}
+
+// 并行调用路由器 rDNS 与浏览器 ip-api.com 批量分类，按请求列表合并并缓存可用结果
+async function fetchAndCacheRdns(ips) {
+  const [rdns, ipapi] = await Promise.all([
+    api('ip_reverse_lookup', { ips: ips.slice(0, 10).join(',') }),
+    ipApiBatch(ips),
+  ]);
+  const rdnsMap = {};
+  for (const item of (rdns.results || [])) rdnsMap[item.ip] = item.name;
+  const infoMap = {};
+  for (const info of ipapi) {
+    if (info && info.status === 'success' && info.query) infoMap[info.query] = info;
+  }
+  let resolved = 0;
+  for (const ip of ips) {
+    const info = infoMap[ip];
+    const rname = (rdnsMap[ip] && rdnsMap[ip] !== '?') ? rdnsMap[ip] : '';
+    if (!info && !rname) continue;
+    rdnsPut(ip, {
+      name: rname || (info && info.reverse) || '?',
+      org: info ? info.org || info.isp || '?' : '?',
+      country: info ? info.country || '' : '',
+      category: classifyIP(info),
+    });
+    renderRdnsCell(ip);
+    resolved++;
+  }
+  return resolved;
+}
+
 // 点【🔍 去向】展开 — 调 ip_connections 拿 top_dst + top_dport，懒加载
 window.devExpand = async (ip) => {
   const rowId = 'dev-' + ip.replace(/\./g, '_');
@@ -3237,8 +3104,7 @@ window.devExpand = async (ip) => {
   }
   detail.classList.remove('hidden');
   let cell = detail.querySelector('td');
-  cell.innerHTML = '<div class="loading"><span class="spinner"></span>读 conntrack...</div>';
-  // R106: catch 补上 — 原来失败时 spinner 卡死 + unhandledrejection 红 toast
+  cell.innerHTML = loadingHtml('读 conntrack...');
   let r;
   try { r = await api('ip_connections', { ip, limit: 12 }); }
   catch (e) {
@@ -3247,26 +3113,14 @@ window.devExpand = async (ip) => {
     if (c2) c2.innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
     return;
   }
-  // 关键：await 期间 traffic 表可能 sig-rebuild 销毁这个 detail 行 — 重查 DOM
+  // await 期间设备表若因成员变动重建，需重查 DOM 节点
   detail = document.getElementById(rowId + '-detail');
-  if (!detail) return;     // 行已没了，放弃
+  if (!detail) return;
   detail.classList.remove('hidden');
   cell = detail.querySelector('td');
   if (!cell) return;
   if (!r || r.total === undefined) { cell.innerHTML = '<span class="muted">读取失败</span>'; return; }
-  // R208: 精确 token 匹配 + 混合判定前置 — 原 includes('256') 子串匹配让
-  // mark=2560/1256 误判 WAN1；且双标记设备（本面板 mwan3 端口分流本身就会
-  // 造出同设备 256+512 并存）恒落第一分支显示「WAN1」，「混合」分支对它的
-  // 本名场景反而不可达 — 只在无任何 WAN 标记（mark=0 / '?'）时渲染，语义
-  // 恰好相反。后端每个 token 后必有空格（'?' 除外），带空格匹配即整词
-  const wanLabel = (() => {
-    const m = r.wan_marks || '';
-    const w1 = m.includes('mark=256 '), w2 = m.includes('mark=512 ');
-    if (w1 && w2) return '🟢🔵 混合';
-    if (w1) return '🟢 WAN1';
-    if (w2) return '🔵 WAN2';
-    return '<span class="muted">未识别</span>';
-  })();
+  const wanLabel = formatWanMark(r.wan_marks, false);
   // 渲染：左侧 top dst，右侧 top dport
   cell.innerHTML = `
     <div class="row small" style="gap:14px;margin-bottom:8px;flex-wrap:wrap">
@@ -3324,38 +3178,9 @@ window.devBulkClassify = async (ip) => {
   }
   if (!ips.length) { toast('全部命中缓存', 'ok'); return; }
   toast(`查 ${ips.length} 个 IP…`, 'info');
-  // R106: catch 补上 — 原来失败只冒 unhandledrejection 红 toast
-  let rdns, ipapi;
   try {
-    [rdns, ipapi] = await Promise.all([
-      api('ip_reverse_lookup', { ips: ips.slice(0, 10).join(',') }),
-      ipApiBatch(ips),
-    ]);
+    await fetchAndCacheRdns(ips);
   } catch (e) { toast('批量分类失败: ' + e.message, 'err'); return; }
-  const rdnsMap = {};
-  for (const item of (rdns.results || [])) rdnsMap[item.ip] = item.name;
-  // R186: R104 只修了 ipReverseLookupAll，这个同构循环漏网 — 原来只遍历 ipapi
-  // 结果：HTTPS 页 mixed-content 必然拦截 ipApiBatch（返回 []，见 ipApiBatch 注释），
-  // 路由器 rDNS 查回来的名字全被丢弃（0 写缓存 0 渲染），toast 却报「✓ 完成 N 个」
-  // 假成功；ip-api 部分失败（status:fail）的 IP 同样丢掉健康的 rDNS 名
-  // （node 提取真函数两场景复现）。同 R104 修法：按 ip-api 建索引、遍历请求列表，
-  // rDNS-only 结果也入缓存并渲染；双路皆空不写缓存留待重试
-  const infoMap = {};
-  for (const info of ipapi) {
-    if (info && info.status === 'success' && info.query) infoMap[info.query] = info;
-  }
-  for (const ip of ips) {
-    const info = infoMap[ip];
-    const rname = (rdnsMap[ip] && rdnsMap[ip] !== '?') ? rdnsMap[ip] : '';
-    if (!info && !rname) continue;
-    rdnsPut(ip, {
-      name: rname || (info && info.reverse) || '?',
-      org: info ? info.org || info.isp || '?' : '?',
-      country: info ? info.country || '' : '',
-      category: classifyIP(info),
-    });
-    renderRdnsCell(ip);
-  }
   toast(`✓ 完成 ${ips.length} 个`, 'ok');
 };
 
@@ -3391,15 +3216,16 @@ function renderPortsTable(ports) {
 }
 
 window.trafficShowAlertHistory = async () => {
+  const ver = currentModuleVer();
   const box = $('#alert-history');
   if (!box) return;
   if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
   box.classList.remove('hidden');
-  box.innerHTML = '<div class="loading"><span class="spinner"></span></div>';
-  // R106: catch 补上 — 原来失败时 spinner 卡死 + unhandledrejection 红 toast
+  box.innerHTML = loadingHtml('');
   let r;
   try { r = await api('traffic_alert_history'); }
-  catch (e) { box.innerHTML = `<span class="muted">加载失败：${escapeHtml(e.message)}</span>`; return; }
+  catch (e) { if (ver === currentModuleVer()) box.innerHTML = `<span class="muted">加载失败：${escapeHtml(e.message)}</span>`; return; }
+  if (ver !== currentModuleVer()) return;
   if (!r.history || r.history.length === 0) {
     box.innerHTML = '<span class="muted">无告警历史</span>';
     return;
@@ -3446,7 +3272,7 @@ MODULES.params = async () => {
   if (ver !== currentModuleVer()) return;   // 已切走，别覆盖新模块
   $('#content').innerHTML = `
     <h1>🎛️ 参数调整</h1>
-    <div class="hint">所有改动两种模式：<strong>🧪 试运行</strong> 仅校验、不写入（R106 起零副作用） · <strong>💾 保存</strong> 写入 UCI + 重启相关服务</div>
+    <div class="hint">所有改动两种模式：<strong>🧪 试运行</strong> 仅校验、不写入（零副作用） · <strong>💾 保存</strong> 写入 UCI + 重启相关服务</div>
 
     <h2>🔀 mwan3 调优</h2>
     <div class="card">
@@ -3580,7 +3406,6 @@ MODULES.params = async () => {
 
 window.paramSet = async (key, value, save) => {
   const r = await api('params_set', { key, value, save: save ? '1' : '0' });
-  // R106: 后端 dry-run 改为纯校验零副作用（不再 uci set），文案如实说明未写入
   toast(r.ok ? (save ? '✓ 已保存（已应用）' : '🧪 校验通过（试运行未写入，点 💾 才生效）') : ('错误: ' + r.error), r.ok ? 'ok' : 'err');
 };
 
@@ -3596,8 +3421,6 @@ window.tgSave = async () => {
 
 window.tgTest = async () => {
   $('#tg-result').textContent = '⏳ 发送中...';
-  // R106: catch 补上 — 原来失败时"发送中..."卡死 + unhandledrejection 红 toast；
-  // await 后重查 DOM（等待期间切走模块容器已销毁）
   let r;
   try { r = await api('tg_test'); }
   catch (e) { r = { ok: false, error: e.message }; }
@@ -3617,10 +3440,7 @@ MODULES.freeze = async () => {
     ['持久启动器', '/data/wan2admin_init.sh', d.startup_script, d.startup_script ? `${d.startup_size || 0} 字节 / ${d.startup_lines || 0} 行` : '缺失或不可执行'],
     ['防火墙 include', 'firewall.wan2admin -> /data/wan2admin_init.sh', d.firewall_include, d.firewall_include ? '已注册' : `当前: ${d.firewall_path || '-'}`],
     ['ShellCrash 自启动兜底', '/data/auto_start.sh', d.auto_start, d.auto_start ? '已挂载' : '未写入'],
-    // R170: cron_last_run=0（刚修复固化、还没到首个分钟 tick / crond 停摆）时
-    // cron_age_sec = 当前 epoch，原来渲染成「最近运行 20691 天前」— 同页
-    // 摘要卡（下方 cron_last_run ? ... : '暂无心跳'）与 sysinfo 页早有守卫，
-    // 唯独这行漏（node 提取真 fmtAge 复现）
+    // cron_last_run=0 时尚未产生首次心跳，避免格式化 epoch 差值
     ['cron 守护', '/etc/crontabs/root 每分钟检查', d.cron_watchdog, d.cron_watchdog ? (d.cron_last_run ? `最近运行 ${fmtAge(d.cron_age_sec)}` : '已注册，等待首次心跳（每分钟）') : '未注册'],
     ['运行时 init', '/etc/init.d/wan2admin + /etc/rc.d/S99wan2admin', d.init_present, d.init_present ? '当前已重建' : '当前缺失，点修复会重建'],
     ['Web 面板进程', 'uhttpd :7777', d.service_running, d.service_running ? '监听中' : '未监听']
@@ -3736,18 +3556,13 @@ window.freezeApply = async () => {
     toast('请求失败: ' + e.message, 'err', 6000);
   }
 };
-// R188: 跨 target 乱序守卫 — 5 个查看按钮共写 #freeze-content，旧目标慢
-// 响应会盖掉刚点的新目标内容（wgViewConf 同轮同族）
-let _freezeViewSeq = 0;
-window.freezeView = async (target = 'startup') => {
-  const seq = ++_freezeViewSeq;
-  const r = await api('freeze_view', { target });
-  if (seq !== _freezeViewSeq) return;
-  const out = $('#freeze-content');   // R106: await 期间切走模块则为 null
-  if (!out) return;
-  out.classList.remove('hidden');
-  out.textContent = `${r.target || target}\n\n${r.content || '(空)'}`;
-};
+window.freezeView = (target = 'startup') => viewConfigOutput({
+  key: 'freeze',
+  action: 'freeze_view',
+  params: { target },
+  outSel: '#freeze-content',
+  format: r => `${r.target || target}\n\n${r.content || '(空)'}`,
+});
 
 // ============ 模块: 设备清单（已知/未知告警）============
 MODULES.devices = async () => {
@@ -3838,10 +3653,7 @@ MODULES.devices = async () => {
 window.devMarkKnown = async (mac) => {
   const id = 'alias-' + mac.replace(/:/g, '');
   const alias = ($('#' + id) || {}).value || '';
-  // R121: 后端别名白名单 tr -cd 'a-zA-Z0-9_ -'（防注入，不放宽）会静默剥离
-  // 中文/点号等 — 之前填「客厅电视」拿到成功 toast 但列表备注是"-"（无声丢
-  // 数据）。前端同款白名单预清洗：有改动就明示实际保存值；标记动作本身不因
-  // 别名字符集失败
+  // 与后端别名白名单保持一致（仅保留英数/空格/_/-），若有字符被剥离则提示实际保存值
   const clean = alias.replace(/[^a-zA-Z0-9_ -]/g, '');
   if (clean !== alias) {
     toast(clean ? `备注仅支持英数/空格/_ -，已保存为「${clean}」` : '备注仅支持英数/空格/_ -，已按无备注保存', 'warn', 4500);
@@ -3854,11 +3666,7 @@ window.devMarkKnown = async (mac) => {
 let _markAllRunning = false;
 window.devMarkAllKnown = async () => {
   if (_markAllRunning) { toast('已在运行中', 'warn'); return; }
-  // R295: finally 的 loadModule('devices') 拽回守卫 — 早年「15 处 setTimeout
-  // loadModule 拽回」收口只扫了 setTimeout 形态，本站点是唯一的**分钟级**
-  // 直呼漏网：30 台未知设备逐台串行 await（慢网单台可到 15s 超时），进度
-  // toast 本就邀请用户去别的模块干活，循环收尾却把人从新模块强行拽回
-  // devices。与 reloadModuleAfter 同语义：切走即放弃刷新（标记本身照常完成）
+  // 保存模块版本，若在批量标记途中切走模块，结束后不再把页面切回 devices
   const ver = currentModuleVer();
   const list = await api('devices_list');
   const unknown = list.devices.filter(x => !x.known);
@@ -3897,15 +3705,8 @@ window.devDelKnown = async (mac) => {
   if (r.ok) loadModule('devices');
 };
 
-// 同时在 dashboard 加未知设备数提示
-const _origDashboard = MODULES.dashboard;
-// (dashboard 已经显示 devices 总数，未知数等用户进 devices 模块再统计)
-
 // ============ 模块: 网络诊断 ============
 MODULES.diag = async () => {
-  // R294: 本模块此前无 ver 快照 — 下面 ipv6/防火墙两条 fire-and-forget 链的
-  // then/catch 均按同名 ID 重查容器，diag→diag 重入后旧实例的慢响应/超时会
-  // 盖掉新实例刚渲染的内容（R113 sysinfo 同族，crash proxies 链同轮同修）
   const ver = currentModuleVer();
   $('#content').innerHTML = `
     <h1>🔍 网络诊断</h1>
@@ -3923,7 +3724,7 @@ MODULES.diag = async () => {
     </div>
 
     <h2>📡 IPv6 状态</h2>
-    <div id="diag-v6" class="card compact"><div class="loading"><span class="spinner"></span></div></div>
+    <div id="diag-v6" class="card compact">${loadingHtml('')}</div>
 
     <h2>🗺 路由表</h2>
     <div class="card">
@@ -3934,7 +3735,7 @@ MODULES.diag = async () => {
     </div>
 
     <h2>🔥 防火墙规则总览</h2>
-    <div id="diag-fw" class="card"><div class="loading"><span class="spinner"></span></div></div>
+    <div id="diag-fw" class="card">${loadingHtml('')}</div>
 
     <h2>⚡ 双 WAN 出口测速对比</h2>
     <div class="card">
@@ -3973,11 +3774,9 @@ MODULES.diag = async () => {
       </div>
     </div>
   `;
-  // 自动加载 IPv6 + 防火墙总览
-  // R105: then/catch 里空检查容器 — 请求期间切走模块时 $() 返回 null，
-  // 原来 then 抛 TypeError → catch 里再抛 → unhandledrejection 弹红 toast
+  // 自动加载 IPv6 + 防火墙总览，并按 ver 守卫重入/切走后的异步落笔
   api('ipv6_status').then(d => {
-    if (ver !== currentModuleVer()) return;   // R294: 重入守卫（同名 ID 空检查拦不住）
+    if (ver !== currentModuleVer()) return;
     const el = $('#diag-v6');
     if (!el) return;
     el.innerHTML = `
@@ -3991,7 +3790,7 @@ MODULES.diag = async () => {
   }).catch(e => { if (ver !== currentModuleVer()) return; const el = $('#diag-v6'); if (el) el.innerHTML = '<span class="muted">加载失败</span>'; });
 
   api('firewall_get').then(d => {
-    if (ver !== currentModuleVer()) return;   // R294: 重入守卫
+    if (ver !== currentModuleVer()) return;
     const el = $('#diag-fw');
     if (!el) return;
     el.innerHTML = `
@@ -4008,18 +3807,13 @@ MODULES.diag = async () => {
   }).catch(e => { if (ver !== currentModuleVer()) return; const el = $('#diag-fw'); if (el) el.innerHTML = '<span class="muted">加载失败</span>'; });
 };
 
-// 防 UX 死胡同：try/catch 所有 diag handler，错误也能让用户看到
-// R167: 工具乱序竞态 — 三个工具共写 #diag-out，先点的慢工具（traceroute 最长
-// 50s）会把后点的快工具刚渲染好的结果整块覆盖：用户最后点的是 Ping，屏上却
-// 挂着几十秒前那次 Traceroute（node 提取真函数乱序复现）。序号守卫：每次
-// 调用取新序号，落笔前不是最新序号即丢弃 — 最后点击的工具永远赢
+// 序号守卫：多个工具共享输出区域，确保最后一次点击的结果不被慢响应覆盖
 let _diagSeq = 0, _qualitySeq = 0, _speedSeq = 0;
 async function _diagRun(label, fn) {
   const out = $('#diag-out');
   if (!out) return;
   const seq = ++_diagSeq;
   out.textContent = label;
-  // print: 序号仍最新才写（DOM 经 $ 重取 — 切页重进后旧引用已失效）
   const print = (txt) => { const el = $('#diag-out'); if (el && seq === _diagSeq) el.textContent = txt; };
   try { await fn(print); }
   catch (e) { print('失败：' + e.message); }
@@ -4039,15 +3833,8 @@ window.diagDns = () => {
   if (!host) return;
   _diagRun('解析 ' + host + '…', async (print) => {
     const r = await api('diag_dns', { host });
-    // R202: ok:false 分支补上（diagQualityBoth R201 同族）— 后端 err（host 带
-    // _ 等白名单外字符 / >253 字符 / 前导 -，HTTP 200 + {ok:false,error}）原来
-    // 照走成功模板：local/google/gateway 三槽全 undefined → 渲染成三段 "?"，
-    // 看着像三台 DNS 服务器全部查无结果，真正的「域名格式错」整个被吞。
-    // 同排 diagPing/diagTrace 靠 r.result||r.error 早就如实展示，唯本函数
-    // 模板不含 r.error。注意成功响应不带 ok 字段 → 必须 === false 判
+    // 成功响应不带 ok 字段，故以 === false 识别后端参数校验错误
     if (r.ok === false) { print('失败：' + (r.error || '未知错误')); return; }
-    // R221: 网关站标签跟随后端实际查询地址（gateway_ip，_is_ip4 严白名单产物；
-    // 旧后端无此字段时回落原文案 192.168.1.1 — 部署错峰窗口渲染逐字节不变）
     print(`═══ 本地 DNS ═══\n${r.local || '?'}\n\n═══ 8.8.8.8 ═══\n${r.google || '?'}\n\n═══ 网关 (${r.gateway_ip || '192.168.1.1'}) ═══\n${r.gateway || '?'}`);
   });
 };
@@ -4055,8 +3842,7 @@ window.diagDns = () => {
 window.diagTrace = () => {
   const host = $('#diag-host').value.trim();
   if (!host) return;
-  // R106: 后端 traceroute -w 1 -m 15 最坏 15 跳×3 探测×1s ≈ 45s —
-  // 原 15s 默认超时对"打不通/丢弃探测"的目标必然中途 abort（恰是最想 trace 的场景）
+  // traceroute 最坏 15 跳 × 3 探测 ≈ 45s，放宽超时至 50s
   _diagRun('Traceroute ' + host + '… (最长约 45 秒)', async (print) => {
     const r = await api('diag_traceroute', { host }, { timeoutMs: 50000 });
     print(r.result || r.error || '(无输出)');
@@ -4064,15 +3850,17 @@ window.diagTrace = () => {
 };
 
 window.diagRoutes = async () => {
+  const ver = currentModuleVer();
   const el = $('#diag-routes');
   el.classList.remove('hidden');
   el.textContent = '加载中…';
-  // R106: 失败时原来"加载中…"卡死 + unhandledrejection 红 toast
   try {
     const r = await api('diag_routes');
-    el.textContent = `═══ main ═══\n${r.main}\n\n═══ table 1 (mwan3 wan) ═══\n${r.table_wan}\n\n═══ table 3 (mwan3 wan_2) ═══\n${r.table_wan2}\n\n═══ ip rule ═══\n${r.rules}`;
+    if (ver === currentModuleVer()) {
+      el.textContent = `═══ main ═══\n${r.main}\n\n═══ table 1 (mwan3 wan) ═══\n${r.table_wan}\n\n═══ table 3 (mwan3 wan_2) ═══\n${r.table_wan2}\n\n═══ ip rule ═══\n${r.rules}`;
+    }
   } catch (e) {
-    el.textContent = '加载失败：' + e.message;
+    if (ver === currentModuleVer()) el.textContent = '加载失败：' + e.message;
   }
 };
 
@@ -4080,12 +3868,9 @@ window.diagQualityBoth = async () => {
   const target = $('#quality-target').value.trim() || '1.1.1.1';
   const count = Math.max(3, Math.min(20, parseInt($('#quality-count').value) || 10));
   const out = $('#quality-out');
-  // R167: 重复点击乱序守卫（_diagRun 同族）— 一轮最长 ~24s，改目标再点时
-  // 旧轮慢响应可后到，把新目标的结果盖成旧目标的（输入框与结果对不上）
   const seq = ++_qualitySeq;
-  out.innerHTML = `<div class="loading"><span class="spinner"></span>双线并行 ping ${count} 次 (~${Math.ceil(count*1.2)}s)...</div>`;
-  // R106: ping -c N 间隔 1s → count≥15 时后端 >15s，原默认超时必 abort
-  // （UI 自己都提示 count=20 要 ~24s，却 15s 就掐）→ 按 count 放宽 + catch 落错误
+  out.innerHTML = loadingHtml(`双线并行 ping ${count} 次 (~${Math.ceil(count*1.2)}s)...`);
+  // ping 间隔约 1s，按 count 动态放宽超时
   let r1, r2;
   try {
     [r1, r2] = await Promise.all([
@@ -4098,17 +3883,9 @@ window.diagQualityBoth = async () => {
     return;
   }
   if (seq !== _qualitySeq) return;
-  // R257: 硬编码 R76 前状态色 → 主题 var（gradeText 粗体文字在亮色白卡上
-  // #48d048/#f0a848 仅 2.02:1 实际不可读、#f04848 3.67:1 不足正文 4.5:1；
-  // var 后亮色 3.77/3.19/4.70，暗色维持 10.0/8.1/6.5 — 与全站 .stat.green
-  // .value 等既有设计系统同值。inline style 吃 var()（R256 同族）
+  // 状态色走 CSS 变量，保证亮暗主题下对比度达标
   const gradeColor = g => g === 'good' ? 'var(--green)' : g === 'warn' ? 'var(--orange)' : 'var(--red)';
   const gradeText  = g => g === 'good' ? '✓ 优' : g === 'warn' ? '⚠ 中' : '✗ 差';
-  // R201: ok:false 分支补上 — 后端 err（target 带 _ / >64 字符 / 前导 - 等
-  // 白名单拒绝，HTTP 200 + {ok:false,error}）原来照走成功模板：9 个字段槽
-  // 全渲染成字面 "undefined"（"undefined ms 平均"/"undefined% 丢包"…）外加
-  // 捏造的「✗ 差」评级，真正的报错文案整个被吞（node 模板复现 9 处
-  // undefined）。err 响应只有 ok/error 两个字段；escapeHtml 兜底
   const cell = (r, lbl) => {
     if (!r.ok) return `
     <div class="stat" style="border-left:4px solid var(--red)">
@@ -4140,11 +3917,8 @@ window.diagQualityBoth = async () => {
 window.diagSpeedBoth = async () => {
   const url = $('#speedtest-url').value.trim() || undefined;
   const out = $('#speedtest-out');
-  // R167: 重复点击乱序守卫（diagQualityBoth 同族）— 换测速 URL 再点时旧轮
-  // 慢响应可后到，结果与输入框 URL 对不上
   const seq = ++_speedSeq;
-  out.innerHTML = '<div class="loading"><span class="spinner"></span>测速中（双线并行 ≤ 8 秒）...</div>';
-  // R106: catch 补上 — 原来失败时 spinner 卡死 + unhandledrejection 红 toast
+  out.innerHTML = loadingHtml('测速中（双线并行 ≤ 8 秒）...');
   let r1, r2;
   try {
     [r1, r2] = await Promise.all([
@@ -4158,9 +3932,6 @@ window.diagSpeedBoth = async () => {
   }
   if (seq !== _speedSeq) return;
   const cell = (r, lbl) => {
-    // R201: err 形态（URL 白名单拒绝等）只有 ok/error 字段 — 原模板渲染成
-    // "WAN1 (undefined)" + "HTTP ? / size 0"，白名单报错文案被吞（quality 同轮
-    // 同修）。带 error 时如实展示；真测速失败（有 http/size）走原文案不变
     if (!r.ok) return `
       <div class="stat" style="border-color:var(--red)">
         <div class="label">${lbl}${r.iface ? ` (${r.iface})` : ''}</div>
@@ -4237,22 +4008,20 @@ MODULES.ports = async () => {
 window.portsSet = async (vid, save) => {
   const ports = $('#ports-vid-' + vid).value.trim();
   if (!/^[0-9 t]+$/.test(ports)) { toast('ports 格式: 数字+空格+t', 'err'); return; }
-  // R105: 文案对齐后端实际行为 — 保存只 commit 不 reload，不会断网
   if (save && !confirm(`确定保存 VID=${vid} → ports="${ports}"？\n写入配置后需 network reload / 重启才生效。`)) return;
   const r = await api('ports_set_vlan', { vid, ports, save: save ? '1' : '0' });
   toast(r.ok ? r.log : ('错误: ' + r.error), r.ok ? 'ok' : 'err');
-  // R105: 后端保存时并不触发 reload，原 8 秒空等无意义，1 秒后刷新读 commit 后的值即可
+  // 后端仅 uci commit 不自动 reload，1 秒后刷新读取配置
   if (r.ok && save) reloadModuleAfter('ports', 1000);
 };
 
 // ============ 模块: 节能模式 ============
 MODULES.energy = async () => {
   const ver = currentModuleVer();
-  $('#content').innerHTML = `<h1>🔋 节能模式</h1><div class="loading"><span class="spinner"></span></div>`;
+  $('#content').innerHTML = `<h1>🔋 节能模式</h1>${loadingHtml('')}`;
   const d = await api('energy_status');
-  if (ver !== currentModuleVer()) return;   // 已切走，别覆盖新模块
-  // R171: energyStopUhttpd 的 confirm/告别屏文案要按看门狗状态分叉（本模块
-  // 每次进入/toggle 后都重取 energy_status，状态足够新鲜）
+  if (ver !== currentModuleVer()) return;
+  // 保存 cron 看门狗状态，供 stop 确认框与告别屏文案分支使用
   window._energyCronOn = !!d.cron_enabled;
   $('#content').innerHTML = `
     <h1>🔋 节能模式</h1>
@@ -4319,25 +4088,13 @@ MODULES.energy = async () => {
 
 window.energyCronToggle = async (enabled) => {
   const r = await api('energy_cron_toggle', { enabled: String(enabled) });
-  // R130: 后端锁忙报错（flock 超时）原来被吞成裸「失败」— 全 app 唯一丢 r.error 的站点
-  // R170: 停止文案如实说明是临时的 — ensure_cron 自愈链（开机 auto_start /
-  // 防火墙 include 的 check / 修复固化链路）会在下次触发时重装看门狗行并
-  // cron restart（chroot 真 dispatch 复现：disable 后跑 check 行即复活、
-  // energy_status 翻回 enabled:true），原文案「不再消耗 CPU」暗示永久性。
-  // 自愈重装是保护性设计不改：该 cron 独担 token GC / alerts·errors 日志
-  // 封顶 / 流量 CSV 截断，永久停用 = tmpfs 无界增长（vm.panic_on_oom=2）
+  // ensure_cron 自愈链会在重启或防火墙重载时自动重新启用看门狗，停止状态仅临时有效
   toast(r.ok ? (enabled ? '✓ cron 监控已启用' : '✓ cron 已停止（临时 — 重启/防火墙重载后自愈链会自动重新启用）') : ('错误: ' + (r.error || '失败')), r.ok ? 'ok' : 'err', r.ok && !enabled ? 5000 : 3000);
   if (r.ok) loadModule('energy');
 };
 
 window.energyStopUhttpd = async () => {
-  // R171: 「停止 uhttpd」原三处文案（卡片/confirm/告别屏）无条件宣称永久关闭
-  // + SSH 恢复，但 cron 看门狗启用时（默认态）wan2admin-cron.sh 每分钟首查
-  // `pgrep uhttpd.*0.0.0.0:7777`，失败即跑 /data/wan2admin_init.sh check →
-  // start_panel 把面板拉活（chroot 真自愈链复现：stop 后 energy_status
-  // pid=""，跑一次 cron 脚本 pid 复活）——「极致省电」实际 ≤60s，SSH 指引
-  // 纯多余。与 R170「停止 cron」同族：自愈是保护性设计不改，文案按看门狗
-  // 状态如实分叉；看门狗已停时原 SSH 文案本来就正确，原样保留
+  // 按 cron 看门狗启用状态分支提示：启用时看门狗会在约 1 分钟内自动拉起面板
   const cronOn = !!window._energyCronOn;
   if (!confirm(cronOn
     ? '真要停止 web 面板？\n\n停止后浏览器立即断开。\n注意：cron 看门狗每分钟自检，约 1 分钟内会自动重启面板（想长停先停止 cron 监控）。'
@@ -4366,7 +4123,7 @@ MODULES.wizard = async () => {
       <div class="muted">健康分（${d.label}）</div>
       <div style="margin-top:14px">
         <button class="green" onclick="wizardApplyRecommended()">✨ 应用推荐配置</button>
-        <span class="muted small" style="margin-left:8px">balanced + sticky 600s + conntrack 上限</span>
+        <span class="muted small" style="margin-left:8px">conntrack 上限（双 WAN 同步配置 mwan3）</span>
       </div>
     </div>
 
@@ -4397,20 +4154,19 @@ MODULES.wizard = async () => {
 };
 
 window.wizardApplyRecommended = async () => {
-  if (!confirm('应用推荐配置？将设置：\n• mwan3 默认策略 = balanced\n• Sticky = 启用（600s）\n• conntrack_max → 131072\n\n会重启 mwan3（短暂可能影响连接）')) return;
+  if (!confirm('应用推荐配置？将设置：\n• conntrack_max → 131072\n• 如已安装 mwan3：默认策略 = balanced、Sticky = 启用（600s）')) return;
   const r = await api('wizard_apply_recommended');
   if (r.ok) {
-    // R135: 后端幂等门 — 已是推荐配置时零写零 mwan3 restart，文案与刷新时序如实跟随
+    // 后端幂等：已是推荐配置时跳过 mwan3 重启并缩短刷新延迟
     const noop = r.changed === false;
     toast(noop ? '✓ 已是推荐配置，无变更（未重启 mwan3）' : '✓ 已应用推荐配置（mwan3 重启中，5s 后刷新）', 'ok');
-    // mwan3 restart 后端是裸 & 后台异步（本机无 nohup），等其稳定后再刷新（之前 1.5s 时 wizard_check 看到 mwan3=down → 评分崩）；无变更时无需等
     reloadModuleAfter('wizard', noop ? 1200 : 5000);
   } else {
     toast('错误: ' + (r.error || '未知'), 'err');
   }
 };
 
-// ============ 模块: 网络接口（只读 / Round 98）============
+// ============ 模块: 网络接口（只读）============
 // 列出 UCI 所有 interface section 的配置 + 运行时状态（MAC/MTU/state/RX/TX/实际 IP）
 MODULES.netif = async () => {
   const ver = currentModuleVer();
@@ -4424,14 +4180,11 @@ MODULES.netif = async () => {
       📖 <strong>完全只读</strong>：列出 <code>/etc/config/network</code> 里所有 interface 的配置和运行时状态。
       不写 UCI、不动网络配置。改 WAN/VLAN 请用「VLAN / WAN」「网口 VLAN」模块。
     </div>
-    <div id="netif-body"><div class="loading"><span class="spinner"></span>读取接口...</div></div>
+    <div id="netif-body">${loadingHtml('读取接口...')}</div>
   `;
   let d;
   try { d = await api('network_interfaces'); }
   catch (e) {
-    // R294: 与下行成功路径的 ver 门对齐 — netif→netif 重入（↻ 刷新）后，
-    // 旧实例的 15s 超时 catch 不得把新实例刚渲染好的同名 #netif-body 盖成
-    // 「加载失败」（null 检查只护「切走」，同名 ID 重入时元素非 null）
     if (currentModuleVer() !== ver) return;
     const el = $('#netif-body'); if (el) el.innerHTML = `<div class="hint danger">加载失败：${escapeHtml(e.message)}</div>`;
     return;
@@ -4468,7 +4221,7 @@ MODULES.netif = async () => {
   `;
 };
 
-// ============ 模块: WiFi 状态（只读 / Round 98）============
+// ============ 模块: WiFi 状态（只读）============
 // iw dev 列出 radio + AP 接口 + 关联客户端（信号/速率/在线时长）。小米私有 daemon 配置不动。
 MODULES.wifi = async () => {
   const ver = currentModuleVer();
@@ -4482,25 +4235,18 @@ MODULES.wifi = async () => {
       📖 <strong>完全只读</strong>：通过 <code>iw dev</code> 读取无线电 / SSID / 信道 / 关联客户端。
       WiFi 配置由小米私有 daemon 管理，本面板不修改。
     </div>
-    <div id="wifi-body"><div class="loading"><span class="spinner"></span>扫描无线接口...</div></div>
+    <div id="wifi-body">${loadingHtml('扫描无线接口...')}</div>
   `;
   let d;
   const wifiForce = window._wifiForce ? '1' : '';
   window._wifiForce = 0;
   try { d = await api('wifi_status', wifiForce ? { _force: '1' } : {}); }
   catch (e) {
-    // R294: 重入守卫（netif catch 同轮同修）— 旧实例超时不得盖新实例健康渲染
     if (currentModuleVer() !== ver) return;
     const el = $('#wifi-body'); if (el) el.innerHTML = `<div class="hint danger">加载失败：${escapeHtml(e.message)}<br><span class="muted small">（路由器可能无 iw 工具或无无线网卡）</span></div>`;
     return;
   }
   if (currentModuleVer() !== ver) return;
-  // R204: ok:false 透传（R201/R202/R203 同族，wifi 模块侧漏网）— 后端唯一 err
-  // 「iw 工具不存在」回 HTTP 200 + {ok:false,error}，是合法 JSON 不走 api() 的
-  // throw，上面 catch 永远接不到；原来 d.radios||[] 归空照走成功路径，渲染成
-  // 捏造的「未检测到无线接口」空态 — 看着像路由器没有无线电，真正的「iw 工具
-  // 不存在」被吞（catch 里那句「路由器可能无 iw 工具」恰是为此写的提示，却挂
-  // 在此响应到不了的分支）。成功响应顶层无 ok 字段，=== false 零误伤
   if (d.ok === false) {
     const el = $('#wifi-body');
     if (el) el.innerHTML = `<div class="hint danger">加载失败：${escapeHtml(d.error || '未知错误')}<br><span class="muted small">（路由器可能无 iw 工具或无无线网卡）</span></div>`;
@@ -4556,10 +4302,7 @@ MODULES.wifi = async () => {
         </div>`;
     }
   }
-  // R171: radio 在但无虚拟接口时（`iw dev` 只出裸 phy#N — radio 被关/重配窗口，
-  // 后端 R124b 起对空 phy 正确闭合 interfaces:[]）radios.length>0 走不进上面的
-  // 空态分支、循环又零产出 → 整个 body 渲染成空白无任何说明（沙箱 fake iw +
-  // headless Chrome 复现 #wifi-body innerHTML=""）。补显式空态
+  // 兜底：存在 phy 但没有任何已启用无线接口时展示明确说明
   if (!html) html = `<div class="card"><span class="muted">检测到 ${radios.length} 个无线电（phy），但当前没有已启用的无线接口 — radio 可能已被关闭</span></div>`;
   $('#wifi-body').innerHTML = html;
 };
@@ -4644,24 +4387,11 @@ MODULES.sysinfo = async () => {
     api('freeze_get').catch(() => null),
     api('firewall_get').catch(() => null)
   ]);
-  // R113: 全站模块加载器守卫最后一个缺口 — 4 个请求期间切走后 #sys-info 等
-  // 容器已销毁，直写 textContent/innerHTML 抛 TypeError（loadModule catch 的
-  // ver 守卫把它静默吞掉 = 无声异常）；sysinfo→sysinfo 快速重入时旧响应还会
-  // 把陈旧数据先写进新页面
   if (ver !== currentModuleVer()) return;
   $('#sys-info').textContent = r.info || '(无)';
   const memUsed = h.mem ? h.mem.used_pct : Math.round(100 - (h.mem_free_kb*100 / 524288));
-  // R218: 「剩余」与 used_pct 同口径 — used_pct 是 MemAvailable 基准
-  // （后端 (total-avail)*100/total，dashboard「内存」卡与 procs「内存使用」卡
-  // 同一口径），原「剩余」却取 MemFree（不含可回收页缓存）：同一行两个数字
-  // 互相矛盾 — 40% 已用 × 512MB ⇒ 剩 ~300MB，行上却写 40MB（按剩余反推是
-  // 92% 已用），Linux 页缓存越满偏差越大且恒偏悲观。后端 sys_health 一直
-  // 同时返回 mem.avail_kb，取它即与 used_pct 精确互补（used% + 剩余/total
-  // ≈ 100%，仅整数舍入差）；h.mem 缺席的死兜底路径维持 MemFree —
-  // 那条 pct 本就按 free 推算，口径自洽
+  // 剩余内存优先使用与 used_pct 同口径的 MemAvailable（avail_kb）
   const memFreeKb = h.mem ? h.mem.avail_kb : h.mem_free_kb;
-  // R257: 条色 → var（亮色轨道 --bg #f6f8f5 上 #48d048/#f0a848 仅 1.89:1
-  // 几乎隐形，WCAG 1.4.11 需 3:1；var 后 3.53/2.98/4.40，暗色 ≥7:1 维持）
   const memBar = `<div class="bar"><div style="width:${memUsed}%; background:${memUsed>80?'var(--red)':memUsed>60?'var(--orange)':'var(--green)'}"></div></div>`;
   const persistOff = persist && persist.enabled === false;
   const persistOk = persist && !persistOff && persist.startup_script && persist.firewall_include && persist.auto_start && persist.cron_watchdog;
@@ -4711,7 +4441,7 @@ window.opsRestart = async (service) => {
   if (!confirm(`确认执行：${label} ${service === 'firewall' || service === 'network' ? '重载' : '重启'}？`)) return;
   const r = await api('ops_restart_service', { service });
   toast(r.ok ? (r.msg || '操作已提交') : ('错误: ' + (r.error || '失败')), r.ok ? 'ok' : 'err');
-  // R104: wg 分支后端全后台化（up.sh 约 +1s 才开跑）→ 刷新延迟拉到 4s
+  // wg 后端异步重建接口，延时 4s 刷新以避开未就绪中间态
   if (r.ok) reloadModuleAfter('sysinfo', service === 'wg' ? 4000 : 2500);
 };
 
@@ -4723,13 +4453,14 @@ window.opsRebootRouter = async () => {
 };
 
 window.errlogShow = async () => {
+  const ver = currentModuleVer();
   const el = $('#errlog');
   el.classList.remove('hidden');
   el.textContent = '加载中...';
-  // R106: catch 补上 — 原来失败时"加载中..."卡死 + unhandledrejection 红 toast
   let r;
   try { r = await api('errlog_get'); }
-  catch (e) { el.textContent = '加载失败：' + e.message; return; }
+  catch (e) { if (ver === currentModuleVer()) el.textContent = '加载失败：' + e.message; return; }
+  if (ver !== currentModuleVer()) return;
   if (!r.entries || r.entries.length === 0) {
     el.textContent = '(无错误)';
     return;
@@ -4738,7 +4469,7 @@ window.errlogShow = async () => {
 };
 
 // ============ 模块: 进程监控（on-demand，不开页面 0 占用）============
-// Round 92: 加 top 风格实时 CPU%（snapshot diff）+ 实时模式（Poller 受 Page Visibility 保护）
+// 支持 snapshot-diff 实时 CPU% 与受 Page Visibility 保护的 3s 实时轮询
 let procState = { sort: 'cpu', limit: 30, filter: '', live: false };
 
 MODULES.procs = async () => {
@@ -4806,20 +4537,7 @@ window.procsToggleLive = () => {
 };
 
 async function procsReload() {
-  // R167: 切排序/条数竞态 — 本函数被 3s live poller 帧与排序/显示按钮
-  // （procsSetSort/SetLimit → loadModule 新首帧）两路并发调用，HTTP 响应可
-  // 乱序返回：旧 sort=cpu 的慢响应会把刚渲染好的内存排序表整块覆盖（按钮
-  // 高亮「内存」、表头写着 RSS、行序却是 CPU 倒序），且 lastResult 被旧数据
-  // 毒化 — 之后的过滤输入都基于错序数据重渲染；live 关闭时无下一帧自愈
-  // （node 提取真函数乱序复现）。sort/limit 是进函数时的快照，返回后与当前
-  // 选择不一致即丢弃本帧；失败分支同守卫 — 旧帧的超时不该把健康的新帧
-  // live 模式关掉、更不该拿旧参数的报错盖掉新表
-  // R294: 补模块重入守卫 — R167 的 sort/limit 快照在 procs→procs 重入
-  // （↻ 刷新 / 同值排序按钮）时值不变拦不住：旧实例在飞帧的 15s 超时 catch
-  // 会把新实例的健康表盖成「扫描失败」，还把模块级共享的 procState.live
-  // 关掉 + Poller.stop 杀死新实例刚起的 live poller；旧帧慢成功同样把陈旧
-  // 快照写回 lastResult（此后过滤/重渲染全基于旧数据）。ver 快照统一收口，
-  // 同实例内 poller 帧 ver 恒等不受影响
+  // 校验模块版本与 sort/limit 快照，避免重入或切换排序时的慢响应覆盖当前视图
   const mver = currentModuleVer();
   const sort = procState.sort, limit = procState.limit;
   const stale = () => sort !== procState.sort || limit !== procState.limit;
@@ -4840,11 +4558,9 @@ async function procsReload() {
   const memUsedPct = Math.round(s.mem_used_kb * 100 / s.mem_total_kb);
   // CPU% 信息（用 cpu_idle_pct 反推：100-idle = 使用率）
   const cpuUsedPct = Math.max(0, Math.min(100, Math.round(100 - parseFloat(s.cpu_idle_pct || 0))));
-  // R217: cpu_win_sec ≥0 → 区间实测（与进程行 snapshot-diff 同口径）；
-  // -1 → 无基线回落开机累计平均，如实标注防止把常数当实时值读
+  // cpu_win_sec ≥0 为区间实测，-1 表示尚无基线而回退到开机累计平均
   const cpuWin = (s.cpu_win_sec === undefined || s.cpu_win_sec < 0) ? '开机平均' : `过去 ${s.cpu_win_sec}s`;
-  const summaryEl = $('#procs-summary');
-  if (summaryEl) summaryEl.innerHTML = `
+  setHTMLIfChanged($('#procs-summary'), `
     <div class="grid">
       <div class="stat"><div class="label">进程数</div><div class="value">${s.proc_count}</div></div>
       <div class="stat ${cpuUsedPct>80?'orange':cpuUsedPct>50?'':'green'}">
@@ -4857,7 +4573,7 @@ async function procsReload() {
         <div class="value">${memUsedPct}%</div>
         <div class="sub">${(s.mem_used_kb/1024).toFixed(0)} / ${(s.mem_total_kb/1024).toFixed(0)} MB</div>
       </div>
-    </div>`;
+    </div>`);
   procsRenderTable();
 }
 
@@ -4867,15 +4583,12 @@ function procsRenderTable() {
   const filter = (procState.filter || '').toLowerCase();
   const rows = r.procs.filter(p => !filter || p.cmd.toLowerCase().includes(filter) || p.comm.toLowerCase().includes(filter));
   const sortLabel = procState.sort === 'mem' ? 'RSS' : procState.sort === 'cpu' ? 'CPU%' : 'PID';
-  // snapshot_age: 0 / -1 → 首次访问无基线；>0 → 显示 "过去 Xs"
   const snapAge = r.summary?.snapshot_age_sec;
   const cpuColHint = (snapAge === undefined || snapAge < 0)
     ? '<span class="muted small" title="首次扫描无基线，下次起显示">（首次 0%）</span>'
     : `<span class="muted small">（过去 ${snapAge}s）</span>`;
   const cores = r.summary?.cores || 1;
-  const el = $('#procs-table');
-  if (!el) return;
-  el.innerHTML = rows.length === 0 ? '<span class="muted">无匹配进程</span>' : `
+  setHTMLIfChanged($('#procs-table'), rows.length === 0 ? '<span class="muted">无匹配进程</span>' : `
     <div class="card">
       <table>
         <thead><tr>
@@ -4890,7 +4603,6 @@ function procsRenderTable() {
         <tbody>
           ${rows.map(p => {
             const pct = parseFloat(p.cpu_pct || 0);
-            // 颜色热度（按 100% / core 阈值）
             const pctClass = pct > 80 ? 'bad' : pct > 30 ? 'warn' : pct > 5 ? '' : 'muted';
             const pctDisplay = pct > 0 ? pct.toFixed(1) + '%' : '<span class="muted">—</span>';
             return `<tr ${p.self?'style="background:rgba(96,165,250,.06);cursor:pointer"':'style="cursor:pointer"'} onclick="procShowDetail(${p.pid})">
@@ -4908,42 +4620,27 @@ function procsRenderTable() {
       <p class="small muted" style="margin-top:8px">
         显示 ${rows.length} / ${r.procs.length} 条 · 按 ${sortLabel} 倒序 · CPU% 上限 ${cores * 100}%（${cores} 核）· ★ 本面板进程 · 点行看详情
       </p>
-    </div>`;
+    </div>`);
 }
 
-// R188: 跨 PID 乱序守卫 — 快速连点两行时先点的慢响应会把后点进程的模态框
-// 整个替换掉，屏上挂着错误进程的详情（wgViewConf 同轮同族）
+// 序号与模块版本守卫，防止快速连点不同行时先点的慢响应替换后点进程的模态框
 let _procDetailSeq = 0;
 window.procShowDetail = async (pid) => {
+  const ver = currentModuleVer();
   const seq = ++_procDetailSeq;
   let d;
   try { d = await api('proc_detail', { pid }); }
-  catch (e) { if (seq === _procDetailSeq) toast('请求失败: ' + e.message, 'err'); return; }
-  if (seq !== _procDetailSeq) return;   // 已点了更新的行，本响应作废
+  catch (e) { if (seq === _procDetailSeq && ver === currentModuleVer()) toast('请求失败: ' + e.message, 'err'); return; }
+  if (seq !== _procDetailSeq || ver !== currentModuleVer()) return;
   if (d.ok === false) { toast(d.error || '查询失败', 'err'); return; }
-  // 简易 modal（用现有 dialog 风格 — 浮层 + 阴影）
-  const old = $('#proc-modal');
-  if (old) old.remove();
-  // 防监听器泄漏：快速双击两行时 old.remove() 只删 DOM，
-  // 上一个 modal 挂在 document 上的 ESC 监听会一直留着 — 这里显式解绑
-  if (window._procModalEsc) {
-    document.removeEventListener('keydown', window._procModalEsc);
-    window._procModalEsc = null;
-  }
+  closeProcModal();
   const modal = document.createElement('div');
   modal.id = 'proc-modal';
   modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center';
-  // 关闭：点蒙层 / ESC 键 / 关闭按钮
-  const close = () => {
-    modal.remove();
-    document.removeEventListener('keydown', escHandler);
-    if (window._procModalEsc === escHandler) window._procModalEsc = null;
-  };
-  const escHandler = (e) => { if (e.key === 'Escape') close(); };
+  const escHandler = (e) => { if (e.key === 'Escape') closeProcModal(); };
   window._procModalEsc = escHandler;
   document.addEventListener('keydown', escHandler);
-  modal.onclick = (e) => { if (e.target === modal) close(); };
-  // 用 originally-passed pid（防 d.pid 不一致 — 后端可能返回不同 schema）
+  modal.onclick = (e) => { if (e.target === modal) closeProcModal(); };
   const dispPid = d.pid != null ? d.pid : pid;
   modal.innerHTML = `
     <div class="card" role="dialog" aria-labelledby="proc-modal-title" style="max-width:760px;width:90%;max-height:80vh;overflow:auto">
@@ -4961,8 +4658,7 @@ window.procShowDetail = async (pid) => {
       <pre style="background:var(--bg);padding:10px;border-radius:6px;font-size:12px;white-space:pre-wrap">${escapeHtml(d.status || '')}</pre>
     </div>`;
   document.body.appendChild(modal);
-  modal.querySelector('#proc-modal-close').onclick = close;
-  // 自动 focus 关闭按钮（键盘用户立刻能 Esc）
+  modal.querySelector('#proc-modal-close').onclick = closeProcModal;
   modal.querySelector('#proc-modal-close').focus();
 };
 
@@ -5020,11 +4716,9 @@ function rdnsPut(ip, data) {
 function classifyIP(info) {
   if (!info) return null;
   const t = (info.org + ' ' + info.asname + ' ' + (info.isp||'') + ' ' + (info.name||'')).toLowerCase();
-  // 顺序很重要：先具体后泛
+  // 顺序：先具体服务后泛分类，避免泛 CDN 规则遮蔽 Cloudflare 专属规则
   const rules = [
     [/googlevideo|youtube/i,                 '📺 YouTube'],
-    // R207: 泛 CDN 备选里去掉 cloudflare — 它把下一行专属规则完全遮蔽（先泛后具体
-    // 违反上面注释的排序原则），Cloudflare 目标恒渲染成泛化「CDN」，专属标签成死规则
     [/akamai|fastly|cloudfront|edgecast|stackpath/i, '🌐 CDN'],
     [/cloudflare/i,                          '🌐 Cloudflare'],
     [/aws|amazon|amazonaws/i,                '☁️ AWS'],
@@ -5068,8 +4762,7 @@ async function ipApiBatch(ips) {
   // 兜底：去掉私网 IP（避免把内网信息泄露给第三方 + 浪费配额）
   ips = ips.filter(ip => !isPrivateIP(ip));
   if (!ips.length) return [];
-  // 配额保护：ip-api 免费版单批 100 IP / 分钟 45 次
-  // 超出时截到 50，前端给提示（之前没限 → 大流量时静默丢请求）
+  // 单批上限截断至 50 个公网 IP，避免触发 ip-api 免费版速率限制
   if (ips.length > 50) {
     toast(`公网 IP 超 50 (${ips.length})，仅查前 50 个`, 'warn', 4000);
     ips = ips.slice(0, 50);
@@ -5124,63 +4817,45 @@ MODULES.ipanalysis = async () => {
 };
 
 window.ipPickFromDevices = async () => {
+  const ver = currentModuleVer();
   const box = $('#ip-pick-list');
   if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
   box.classList.remove('hidden');
-  box.innerHTML = '<div class="loading"><span class="spinner"></span>加载设备...</div>';
-  // R106: catch 补上 — 原来失败时 spinner 卡死 + unhandledrejection 红 toast
+  box.innerHTML = loadingHtml('加载设备...');
   let r;
   try { r = await api('traffic_by_device'); }
-  catch (e) { box.innerHTML = `<span class="muted">加载失败：${escapeHtml(e.message)}</span>`; return; }
+  catch (e) { if (ver === currentModuleVer()) box.innerHTML = `<span class="muted">加载失败：${escapeHtml(e.message)}</span>`; return; }
+  if (ver !== currentModuleVer()) return;
   const top = (r.devices || []).slice().sort((a,b) => (b.connections||0) - (a.connections||0)).slice(0, 12);
-  // d.ip 已被后端校验为 192.168.x.x 格式，但通过 dataset 走 escape 路径更稳
   box.innerHTML = `<div class="row" style="flex-wrap:wrap;gap:6px">${top.map(d => `
     <span class="chip" data-ip="${escapeHtml(d.ip)}" onclick="document.getElementById('ip-input').value=this.dataset.ip; ipAnalyze(); document.getElementById('ip-pick-list').classList.add('hidden')">
       ${escapeHtml(d.hostname || d.ip)}<span class="num">${Number(d.connections)||0}</span>
     </span>`).join('')}</div>`;
 };
 
-// R189: 乱序守卫（R167/R188 序号族漏网站点）— #ip-result 与 ipState.lastResult
-// 都按进函数时的 ip 快照写入，无任何 staleness 守卫：快速换目标（设备 chip
-// 一点一个 / 模块重入自动分析与手点并发）时，先点 IP 的慢响应会把后点 IP
-// 刚渲染好的分析整页盖回去，且 ipState.lastResult 一并翻旧 — 此后点「批量
-// 反查」反查的是旧设备的 top_dst（写错 IP 的 rdns 缓存）；catch 路径同险
-// （旧点击的超时冒充新点击报「查询失败」，盖掉健康结果）。node 提取真函数
-// 乱序复现三场景全中。序号守卫：落笔前非最新序号即丢弃 — 最后一次点击永远赢
+// 序号守卫：防止快速切换查询目标时慢响应覆盖当前分析结果与 lastResult
 let _ipAnalyzeSeq = 0;
 window.ipAnalyze = async () => {
+  const ver = currentModuleVer();
   const ip = $('#ip-input').value.trim();
   if (!ip) { toast('请输入或选择 IP', 'warn'); return; }
   ipState.ip = ip;
   const seq = ++_ipAnalyzeSeq;
   const out = $('#ip-result');
-  out.innerHTML = '<div class="loading"><span class="spinner"></span>读取 conntrack...</div>';
-  // R106: catch 补上 — 原来失败时 spinner 卡死 + unhandledrejection 红 toast
+  out.innerHTML = loadingHtml('读取 conntrack...');
   let r;
   try { r = await api('ip_connections', { ip, limit: 15 }); }
   catch (e) {
-    if (seq !== _ipAnalyzeSeq) return;   // 已有更新的一次点击，本响应作废
+    if (seq !== _ipAnalyzeSeq || ver !== currentModuleVer()) return;
     out.innerHTML = `<div class="hint danger">查询失败：${escapeHtml(e.message)}</div>`; return;
   }
-  if (seq !== _ipAnalyzeSeq) return;
+  if (seq !== _ipAnalyzeSeq || ver !== currentModuleVer()) return;
   if (!r.total && r.total !== 0) {
     out.innerHTML = `<div class="hint danger">查询失败：${escapeHtml(r.error || '未知错误')}</div>`;
     return;
   }
   ipState.lastResult = r;
-  // R208: 同 devExpand 的 WAN 标签修复 — token 整词匹配（在未 trim 的原串上，
-  // 末 token 的尾空格才在）+ 双标记先判混合；单标记行为与原一致，其余照旧
-  // 展示原始 marks
-  const wanLabel = (() => {
-    const raw = r.wan_marks || '';
-    const marks = raw.trim();
-    if (!marks) return '<span class="muted">未识别</span>';
-    const w1 = raw.includes('mark=256 '), w2 = raw.includes('mark=512 ');
-    if (w1 && w2) return '🟢🔵 混合 (mark 256+512)';
-    if (w1) return '🟢 WAN1 (mark 256)';
-    if (w2) return '🔵 WAN2 (mark 512)';
-    return `<code class="small">${escapeHtml(marks)}</code>`;
-  })();
+  const wanLabel = formatWanMark(r.wan_marks, true);
   out.innerHTML = `
     <h2>📊 概览 <span class="muted small">${escapeHtml(r.hostname)} · ${escapeHtml(r.mac)}</span></h2>
     <div class="grid">
@@ -5262,45 +4937,18 @@ function renderRdnsCell(ip) {
 }
 
 window.ipReverseLookup = async (ip) => {
-  // 1. 缓存命中 → 不发请求
   if (rdnsGet(ip)) { renderRdnsCell(ip); return; }
-  // 2. 内网 IP 不查 ip-api（防泄露 / 节省配额），打个标
   if (isPrivateIP(ip)) {
     rdnsPut(ip, { name: '?', org: '内网', country: '', category: '🏠 私网' });
     renderRdnsCell(ip);
     return;
   }
-  // 3. 走路由器 rDNS（nslookup 本地）+ 在线 ip-api 分类，并行
-  // R106: catch 补上 — 原来失败只冒 unhandledrejection 红 toast
-  let rdns, ipapi;
-  try {
-    [rdns, ipapi] = await Promise.all([
-      api('ip_reverse_lookup', { ips: ip }),
-      ipApiBatch([ip]),
-    ]);
-  } catch (e) { toast('反查失败: ' + e.message, 'err'); return; }
-  // R187: 批量两站点（R104 ipReverseLookupAll / R186 devBulkClassify）已改成
-  // 「双空不写缓存留待重试」，单查这里仍无条件 rdnsPut — HTTPS 页 mixed-content
-  // 必拦 ip-api（恒 []）+ 目标无 PTR（rDNS 返 '?'）时，全空负结果被写进 24h
-  // 缓存：此后每次点「↻ 分析」都在第一行命中缓存渲染空 cell，静默无操作且
-  // 整个会话不再重试（HTTP 页撞上 ip-api 45 req/min 限速的 429 同样中招，
-  // 限速 1 分钟就过、缓存却挡 24h）。对齐批量口径：后端 '?' 视为无结果，
-  // 双空不写缓存 + 明示可重试；rDNS '?' 时 name 回落 ip-api reverse 字段
-  const rname0 = (rdns.results && rdns.results[0]) ? rdns.results[0].name : '?';
-  const rname = (rname0 && rname0 !== '?') ? rname0 : '';
-  const info = (ipapi[0] && ipapi[0].status === 'success') ? ipapi[0] : null;
-  if (!info && !rname) {
+  let resolved;
+  try { resolved = await fetchAndCacheRdns([ip]); }
+  catch (e) { toast('反查失败: ' + e.message, 'err'); return; }
+  if (!resolved) {
     toast('该 IP 无 rDNS 记录且 ip-api 无结果（未缓存，可重试）', 'warn');
-    return;
   }
-  const data = {
-    name: rname || (info && info.reverse) || '?',
-    org: info ? info.org || info.isp || '?' : '?',
-    country: info ? info.country || '' : '',
-    category: classifyIP(info),
-  };
-  rdnsPut(ip, data);
-  renderRdnsCell(ip);
 };
 
 window.ipReverseLookupAll = async () => {
@@ -5309,7 +4957,6 @@ window.ipReverseLookupAll = async () => {
   let cachedCount = 0;
   const toFetch = [];
   for (const d of r.top_dst) {
-    // 私网 / 多播跳过（含 docker / k8s 常用的 172.17-31 段）
     if (isPrivateIP(d.dst)) {
       if (!rdnsGet(d.dst)) {
         rdnsPut(d.dst, { name: '?', org: '内网', country: '', category: '🏠 私网' });
@@ -5321,44 +4968,15 @@ window.ipReverseLookupAll = async () => {
     if (rdnsGet(d.dst)) { renderRdnsCell(d.dst); cachedCount++; }
     else toFetch.push(d.dst);
   }
-  const ips = toFetch.slice(0, 30);   // ip-api 上限 100，留余量
+  const ips = toFetch.slice(0, 30);
   if (!ips.length) {
     toast(`✓ 全部 ${cachedCount} 个命中缓存`, 'ok');
     return;
   }
   toast(`缓存 ${cachedCount} 个，反查 + 分类 ${ips.length} 个 (并行)…`, 'info');
-  // 并行：路由器 rDNS + 浏览器→ip-api.com
-  // R106: catch 补上 — 原来失败只冒 unhandledrejection 红 toast
-  let rdns, ipapi;
   try {
-    [rdns, ipapi] = await Promise.all([
-      api('ip_reverse_lookup', { ips: ips.slice(0, 10).join(',') }), // rDNS 限 10
-      ipApiBatch(ips),
-    ]);
+    await fetchAndCacheRdns(ips);
   } catch (e) { toast('批量反查失败: ' + e.message, 'err'); return; }
-  const rdnsMap = {};
-  for (const item of (rdns.results || [])) rdnsMap[item.ip] = item.name;
-  // R104 修复：原来只遍历 ipapi 结果 — ip-api 不可达时（HTTPS 页 mixed-content
-  // 必然拦截，ipApiBatch 返回 []）路由器 rDNS 查回来的名字全被丢弃不渲染，
-  // 而单个查询 ipReverseLookup 却正确降级。改为按 ipapi 建索引、遍历请求列表，
-  // rDNS-only 结果也入缓存并渲染（与单查行为一致）。
-  const infoMap = {};
-  for (const info of ipapi) {
-    if (info && info.status === 'success' && info.query) infoMap[info.query] = info;
-  }
-  for (const ip of ips) {
-    const info = infoMap[ip];
-    // 后端 rDNS 无结果时返回 "?"，视为无结果
-    const rname = (rdnsMap[ip] && rdnsMap[ip] !== '?') ? rdnsMap[ip] : '';
-    if (!info && !rname) continue;  // 两路都没结果 → 不写缓存，下次可重试
-    rdnsPut(ip, {
-      name: rname || (info && info.reverse) || '?',
-      org: info ? info.org || info.isp || '?' : '?',
-      country: info ? info.country || '' : '',
-      category: classifyIP(info),
-    });
-    renderRdnsCell(ip);
-  }
   toast(`✓ 反查 + 分类 ${ips.length} 个完成`, 'ok');
 };
 
@@ -5395,9 +5013,6 @@ function applyTheme(mode) {
   else root.setAttribute('data-theme', mode);
   const btn = $('#theme-btn');
   if (btn) {
-    // 用扁平 SVG，跟随模式变图：system=半月 / dark=月 / light=太阳
-    const sym = { system: 'i-theme', dark: 'i-theme', light: 'i-theme' }[mode] || 'i-theme';
-    btn.innerHTML = `<svg class="i-md"><use href="#${sym}"/></svg>`;
     btn.title = `主题: ${mode === 'system' ? '跟随系统' : mode === 'dark' ? '暗色' : '亮色'} (点切换)`;
   }
   // 同步浏览器顶栏色
@@ -5409,15 +5024,7 @@ function applyTheme(mode) {
     meta.setAttribute('content', effective === 'light' ? '#f6f8f5' : '#0f1115');
   }
 }
-// R249: localStorage 读侧白名单（rdnsCache sessionStorage 解析防线同款 —
-// 读侧防线须独立成立，R110 原则）。非法值（手改/同源其他工具写入/陈旧残留）
-// 原样进 cycleTheme 的三键映射表必 miss 出 undefined，setItem 按 Web Storage
-// 规范把字符串 "undefined" 写回 → 之后每次点击永远 miss：主题按钮从此永久
-// 失灵（toast 还谎报「亮色」），且 applyTheme(undefined) 落下
-// data-theme="undefined" — CSS 侧 :not(dark):not(light) 按跟随系统渲染，
-// meta theme-color 却按暗色写死，页面亮、顶栏暗分叉（node 逐字提取复现：
-// 一次污染即被面板自己持久化成死锁）。白名单外一律归一为 system，
-// 合法值三态循环逐字节不变。
+// 读侧白名单校验，异常值一律归一为 system，避免主题切换进入无效状态
 function themeMode() {
   const m = localStorage.getItem('theme');
   return m === 'dark' || m === 'light' || m === 'system' ? m : 'system';
@@ -5428,40 +5035,24 @@ window.cycleTheme = () => {
   applyTheme(next);
   toast(`主题: ${next === 'system' ? '跟随系统' : next === 'dark' ? '暗色' : '亮色'}`, 'ok', 1500);
 };
-// 启动时应用持久化主题
 applyTheme(themeMode());
-// 系统主题变了，跟着变（仅在 mode=system 时）
 matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
   if (themeMode() === 'system') applyTheme('system');
 });
 
 // ============ 启动 ============
-// 导航点击
+// 导航点击：保留 Ctrl/Cmd/Shift/Alt 修饰键的浏览器默认链接语义（新标签页/窗口打开）
 $('#nav').addEventListener('click', e => {
   const a = e.target.closest('a');
   if (a && a.dataset.m) {
-    // R244: 修饰键点击交还浏览器默认 — R243 补 href 后锚点承诺了标准链接语义
-    // （中键 auxclick 已天然开新标签页），但 Ctrl/Cmd+点击走的是 click 事件，
-    // 原无条件 preventDefault 把「新标签页打开 #module 深链」吞成当前页切模块
-    // （Shift=新窗口、Alt=下载 同被吞）。放行后新标签页经既有 hash 路由
-    // （enterApp 读 location.hash + MODULES null 原型白名单）落回同一模块；
-    // 当前页 URL 不变。普通点击 / Enter 触发（无修饰键）行为逐字节不变
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     loadModule(a.dataset.m);
   }
 });
 
-// hash 路由（去重：loadModule 内部 location.hash = name 也会触发本事件，
-// 不比对 _currentModule 的话每次导航点击都双重加载 = 所有 API 请求 ×2）
+// hash 路由：仅在主界面可见时处理，并比对 _currentModule 去重
 window.addEventListener('hashchange', () => {
-  // R245: 登录屏守卫（快捷键 handler 的 #app hidden 门同款，本处漏网）—
-  // logout 的 location.reload 保留 hash 历史，登录屏上按「后退」/改 hash 会
-  // 无鉴权跑 loadModule：首个 API 回 code:401，api() 强制整页 reload，正在
-  // 输入的密码被清空（node vm 真 handler 提取复现）。登录屏只让 hash 静默
-  // 变化，登录后 enterApp 读 location.hash 落回同一模块 — 深链语义不变；
-  // null 守卫兜 energyStopUhttpd 告别屏（body 已整体替换，#app 不存在）。
-  // 登录态（#app 可见）路径逐字节不变
   const app = $('#app');
   if (!app || app.classList.contains('hidden')) return;
   const m = location.hash.slice(1);
@@ -5470,11 +5061,6 @@ window.addEventListener('hashchange', () => {
 
 // ============ 键盘快捷键 ============
 document.addEventListener('keydown', e => {
-  // 只在主面板激活时
-  // R249: null 守卫 — energyStopUhttpd 告别屏把 document.body.innerHTML 整体
-  // 替换后 #app 不存在，本 document 级监听仍存活，原来任何按键都在首行抛
-  // TypeError（R245 hashchange 同族同修的漏网点；Esc 分支的 $('#toasts') 同样
-  // 已缺席，靠此门一并挡住）
   const app = $('#app');
   if (!app || app.classList.contains('hidden')) return;
 
@@ -5514,9 +5100,7 @@ document.addEventListener('keydown', e => {
   if (!t) return;
   try {
     const j = await api('ping');
-    // R113: ping 免鉴权 — 原来 j.ok 恒真，陈旧 token（路由器重启 / 4h GC 后必现）
-    // 照样 enterApp，首个模块请求 401 才 removeToken + 整页 reload 回登录屏。
-    // 后端 ping 现回报 authed 真假；!== false 兼容旧后端（无字段 = 原行为）
+    // ping 免鉴权，通过 authed 字段校验当前 token 是否仍然有效
     if (j.ok && j.authed !== false) enterApp();
     else sessionStorage.removeItem('token');
   } catch (e) {

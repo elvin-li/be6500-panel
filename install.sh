@@ -66,7 +66,8 @@ tar -xzf "$PKG_FILE" -C "$UNPACK"
 
 install_atomic() {
     _src="$1"; _dst="$2"; _mode="${3:-644}"
-    mkdir -p "$(dirname "$_dst")"
+    _dir="${_dst%/*}"
+    [ -d "$_dir" ] || mkdir -p "$_dir"
     cp "$_src" "${_dst}.tmp.$$"
     chmod "$_mode" "${_dst}.tmp.$$"
     mv -f "${_dst}.tmp.$$" "$_dst"
@@ -85,7 +86,7 @@ install_atomic "$UNPACK/system/wan2admin.init" "/etc/init.d/wan2admin" 755
 
 for f in "$UNPACK"/system/central-hub/*.sh; do
     [ -f "$f" ] || continue
-    install_atomic "$f" "/data/usr/optimize/$(basename "$f")" 755
+    install_atomic "$f" "/data/usr/optimize/${f##*/}" 755
 done
 
 echo "[3/4] 注册持久化自启与看门狗，启动 :7777 面板..."
@@ -119,7 +120,7 @@ SSHEOF
     mv -f /data/auto_ssh/ssh_persist.sh.tmp.$$ /data/auto_ssh/ssh_persist.sh
     /data/auto_ssh/ssh_persist.sh || true
 
-    if [ "$(uci -q get firewall.auto_ssh_persist.path 2>/dev/null)" != "/data/auto_ssh/ssh_persist.sh" ]; then
+    if [ "$(uci -q get firewall.auto_ssh_persist.path 2>/dev/null || true)" != "/data/auto_ssh/ssh_persist.sh" ]; then
         uci set firewall.auto_ssh_persist=include
         uci set firewall.auto_ssh_persist.type='script'
         uci set firewall.auto_ssh_persist.path='/data/auto_ssh/ssh_persist.sh'

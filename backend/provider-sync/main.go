@@ -10,9 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -68,6 +68,17 @@ func parse(b []byte) *node {
 	return doc.Content[0]
 }
 
+func cloneNode(n *node) *node {
+	c := *n
+	if len(n.Content) > 0 {
+		c.Content = make([]*node, len(n.Content))
+		for i, ch := range n.Content {
+			c.Content[i] = cloneNode(ch)
+		}
+	}
+	return &c
+}
+
 var yamlEscape = regexp.MustCompile(`\\(?:\\|U[0-9A-Fa-f]{8})`)
 
 func encode(n *node) []byte {
@@ -81,7 +92,8 @@ func encode(n *node) []byte {
 		if len(m) == 10 {
 			r, e := strconv.ParseUint(string(m[2:]), 16, 32)
 			if e == nil && r > 0xffff && r <= 0x10ffff {
-				return []byte(string(rune(r)))
+				var u [4]byte
+				return u[:utf8.EncodeRune(u[:], rune(r))]
 			}
 		}
 		return m
@@ -92,8 +104,14 @@ var nameRE = regexp.MustCompile("^[a-zA-Z0-9_-]{1,32}$")
 
 func sources(b []byte) catalog {
 	c := catalog{urls: map[string]string{}}
-	for _, l := range strings.Split(string(b), "\n") {
-		l = strings.TrimSpace(l)
+	for len(b) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(b, '\n'); nl >= 0 {
+			line, b = b[:nl], b[nl+1:]
+		} else {
+			line, b = b, nil
+		}
+		l := strings.TrimSpace(string(line))
 		if l == "" || strings.HasPrefix(l, "#") {
 			continue
 		}
@@ -151,11 +169,15 @@ func providers(p *node, c catalog) (diff, bool) {
 		keep = append(keep, k, v)
 	}
 	p.Content = keep
+	var tmpl *node
 	for _, name := range c.names {
 		if seen[name] {
 			continue
 		}
-		v := parse([]byte("type: http\ninterval: 43200\nhealth-check: {enable: true, lazy: true, url: 'https://www.gstatic.com/generate_204', interval: 180}\nheader: {User-Agent: [clash.meta]}\n"))
+		if tmpl == nil {
+			tmpl = parse([]byte("type: http\ninterval: 43200\nhealth-check: {enable: true, lazy: true, url: 'https://www.gstatic.com/generate_204', interval: 180}\nheader: {User-Agent: [clash.meta]}\n"))
+		}
+		v := cloneNode(tmpl)
 		set(v, "url", str(c.urls[name]))
 		set(v, "path", str("./providers/wan2admin-"+name+".yaml"))
 		p.Content = append(p.Content, str(name), v)
@@ -164,8 +186,49 @@ func providers(p *node, c catalog) (diff, bool) {
 	}
 	return d, changed
 }
-func updateGroup(g *node, d diff, c catalog) bool {
+type syncRules struct {
+	mainGroups    map[string]bool
+	groupPrefixes map[string]string
+}
+
+func loadSyncRules(groups *node) syncRules {
+	r := syncRules{
+		mainGroups:    map[string]bool{},
+		groupPrefixes: map[string]string{},
+	}
+	if env := strings.TrimSpace(os.Getenv("PROVIDER_SYNC_MAIN_GROUPS")); env != "" {
+		for _, item := range strings.Split(env, ",") {
+			if name := strings.TrimSpace(item); name != "" {
+				r.mainGroups[name] = true
+			}
+		}
+	} else if groups != nil && groups.Kind == yaml.SequenceNode {
+		for _, g := range groups.Content {
+			if val(g, "type") == "select" {
+				if name := val(g, "name"); name != "" {
+					r.mainGroups[name] = true
+					break
+				}
+			}
+		}
+	}
+	if env := strings.TrimSpace(os.Getenv("PROVIDER_SYNC_GROUP_PREFIXES")); env != "" {
+		for _, item := range strings.Split(env, ",") {
+			if eq := strings.IndexByte(item, '='); eq > 0 {
+				g := strings.TrimSpace(item[:eq])
+				p := strings.TrimSpace(item[eq+1:])
+				if g != "" && p != "" {
+					r.groupPrefixes[g] = p
+				}
+			}
+		}
+	}
+	return r
+}
+
+func updateGroup(g *node, d diff, c catalog, sr syncRules) bool {
 	changed := false
+	gName := val(g, "name")
 	for _, k := range []string{"use", "proxies"} {
 		list := field(g, k)
 		if list == nil {
@@ -186,7 +249,7 @@ func updateGroup(g *node, d diff, c catalog) bool {
 			}
 			keep = append(keep, item)
 		}
-		if k == "proxies" && (hadManaged || val(g, "name") == "🚀 节点选择") {
+		if k == "proxies" && (hadManaged || sr.mainGroups[gName]) {
 			for _, name := range d.added {
 				keep = append(keep, str(name))
 				changed = true
@@ -194,14 +257,15 @@ func updateGroup(g *node, d diff, c catalog) bool {
 		}
 		if len(keep) == 0 && len(list.Content) > 0 {
 			if k == "use" && val(g, "filter") != "" {
+				prefix := sr.groupPrefixes[gName]
 				for _, n := range c.names {
-					if val(g, "name") != "VIP-US" || strings.HasPrefix(strings.ToUpper(n), "VIP") {
+					if prefix == "" || (len(n) >= len(prefix) && strings.EqualFold(n[:len(prefix)], prefix)) {
 						keep = append(keep, str(n))
 					}
 				}
 			}
 			if len(keep) == 0 {
-				fail("移除后策略组将没有候选，请先调整 " + val(g, "name"))
+				fail("移除后策略组将没有候选，请先调整 " + gName)
 			}
 		}
 		list.Content = keep
@@ -210,7 +274,7 @@ func updateGroup(g *node, d diff, c catalog) bool {
 }
 
 // Encode only changed top-level sections. Preserve rules, DNS and credentials byte-for-byte.
-func render(raw []byte, c catalog) ([]byte, diff) {
+func render(raw []byte, c catalog) ([]byte, diff, syncRules) {
 	root := parse(raw)
 	p := field(root, "proxy-providers")
 	d, pc := providers(p, c)
@@ -218,6 +282,7 @@ func render(raw []byte, c catalog) ([]byte, diff) {
 	if groups == nil || groups.Kind != yaml.SequenceNode {
 		fail("缺少策略组")
 	}
+	sr := loadSyncRules(groups)
 	gc := false
 	kept := []*node{}
 	names := map[string]bool{}
@@ -238,71 +303,85 @@ func render(raw []byte, c catalog) ([]byte, diff) {
 			gc = true
 			continue
 		}
-		if updateGroup(g, d, c) {
+		if updateGroup(g, d, c, sr) {
 			gc = true
 		}
 		kept = append(kept, g)
 	}
 	groups.Content = kept
+	var tmpl *node
 	for _, name := range c.names {
 		if names[name] {
 			continue
 		}
-		g := parse([]byte("{name: x, type: url-test, tolerance: 100, lazy: true, use: [x]}"))
+		if tmpl == nil {
+			tmpl = parse([]byte("{name: x, type: url-test, tolerance: 100, lazy: true, use: [x]}"))
+		}
+		g := cloneNode(tmpl)
 		set(g, "name", str(name))
 		field(g, "use").Content[0] = str(name)
 		groups.Content = append(groups.Content, g)
 		gc = true
 	}
-	type edit struct {
-		start, end int
-		data       string
+	if !pc && !gc {
+		return raw, d, sr
 	}
-	var edits []edit
-	lines := strings.SplitAfter(string(raw), "\n")
+	lines := bytes.SplitAfter(raw, []byte("\n"))
+	var buf bytes.Buffer
+	buf.Grow(len(raw))
+	cursor := 0
 	for i := 0; i < len(root.Content); i += 2 {
 		k := root.Content[i]
 		if !(k.Value == "proxy-providers" && pc || k.Value == "proxy-groups" && gc) {
 			continue
 		}
+		start := k.Line - 1
 		end := len(lines)
 		if i+2 < len(root.Content) {
 			end = root.Content[i+2].Line - 1
 		}
+		if start < cursor {
+			start = cursor
+		}
+		for _, l := range lines[cursor:start] {
+			buf.Write(l)
+		}
 		part := &node{Kind: yaml.MappingNode, Content: []*node{str(k.Value), root.Content[i+1]}}
-		edits = append(edits, edit{k.Line - 1, end, string(encode(part))})
+		buf.Write(encode(part))
+		cursor = end
 	}
-	sort.Slice(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
-	for _, e := range edits {
-		lines = append(lines[:e.start], append([]string{e.data}, lines[e.end:]...)...)
+	for _, l := range lines[cursor:] {
+		buf.Write(l)
 	}
-	return []byte(strings.Join(lines, "")), d
+	return buf.Bytes(), d, sr
 }
-func overlay(raw []byte, d diff, c catalog) []byte {
+func overlay(raw []byte, d diff, c catalog, sr syncRules) []byte {
 	// ShellCrash uses trailing #group directives on flow-style entries.
-	lines := strings.SplitAfter(string(raw), "\n")
+	lines := bytes.SplitAfter(raw, []byte("\n"))
+	changed := false
 	for i, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "#") || strings.TrimSpace(line) == "" {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
 		// Existing multiline overlays need no rewrite when all of their references survive.
-		if !strings.HasPrefix(strings.TrimSpace(line), "- {") {
+		if !bytes.HasPrefix(trimmed, []byte("- {")) {
 			root := parse(raw)
 			if root.Kind != yaml.SequenceNode {
 				fail("自定义策略组格式不受支持")
 			}
 			for _, g := range root.Content {
-				if updateGroup(g, d, c) || d.removed[val(g, "name")] {
+				if updateGroup(g, d, c, sr) || d.removed[val(g, "name")] {
 					fail("请先调整多行自定义策略组 " + val(g, "name"))
 				}
 			}
 			return raw
 		}
-		end := strings.LastIndex(line, "}")
+		end := bytes.LastIndexByte(line, '}')
 		if end < 0 {
 			fail("自定义策略组不完整")
 		}
-		entry := parse([]byte(line[:end+1]))
+		entry := parse(line[:end+1])
 		if entry.Kind != yaml.SequenceNode || len(entry.Content) != 1 {
 			fail("自定义策略组格式错误")
 		}
@@ -310,37 +389,57 @@ func overlay(raw []byte, d diff, c catalog) []byte {
 		if d.removed[val(g, "name")] {
 			fail("自定义策略组与已删除来源重名")
 		}
-		if updateGroup(g, d, c) {
-			lines[i] = strings.TrimSpace(string(encode(entry))) + line[end+1:]
+		if updateGroup(g, d, c, sr) {
+			enc := bytes.TrimSpace(encode(entry))
+			out := make([]byte, 0, len(enc)+len(line)-end-1)
+			out = append(out, enc...)
+			out = append(out, line[end+1:]...)
+			lines[i] = out
+			changed = true
 		}
 	}
-	return []byte(strings.Join(lines, ""))
+	if !changed {
+		return raw
+	}
+	return bytes.Join(lines, nil)
 }
 
 type choice struct {
 	Now string
-	All []string
 }
 
 func choices(raw []byte, live map[string]choice, d diff) []byte {
-	var out []string
-	for _, l := range strings.SplitAfter(string(raw), "\n") {
-		pair := strings.SplitN(strings.TrimRight(l, "\r\n"), ",", 2)
-		if len(pair) == 2 {
-			if d.removed[pair[0]] {
+	var buf bytes.Buffer
+	buf.Grow(len(raw))
+	for len(raw) > 0 {
+		var l []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			l, raw = raw[:nl+1], raw[nl+1:]
+		} else {
+			l, raw = raw, nil
+		}
+		trimmed := bytes.TrimRight(l, "\r\n")
+		if comma := bytes.IndexByte(trimmed, ','); comma >= 0 {
+			k := string(trimmed[:comma])
+			v := string(trimmed[comma+1:])
+			if d.removed[k] {
 				continue
 			}
-			if d.removed[pair[1]] {
-				cur := live[pair[0]].Now
+			if d.removed[v] {
+				cur := live[k].Now
 				if cur == "" || d.removed[cur] {
 					continue
 				}
-				l = pair[0] + "," + cur + "\n"
+				buf.WriteString(k)
+				buf.WriteByte(',')
+				buf.WriteString(cur)
+				buf.WriteByte('\n')
+				continue
 			}
 		}
-		out = append(out, l)
+		buf.Write(l)
 	}
-	return []byte(strings.Join(out, ""))
+	return buf.Bytes()
 }
 
 type providerReply struct{ VehicleType string }
@@ -390,19 +489,23 @@ func main() {
 	}
 	var live struct{ Proxies map[string]choice }
 	check(json.Unmarshal(read(at("groups.json")), &live), "无法读取现有节点选择")
-	base, bd := render(read(at("base")), c)
-	run, rd := render(read(at("runtime")), c)
+	base, bd, sr := render(read(at("base")), c)
+	runtimeRaw := read(at("runtime"))
+	run, rd, _ := render(runtimeRaw, c)
 	for n := range rd.removed {
 		bd.removed[n] = true
 	}
 	write(at("next-base"), base)
 	write(at("next-runtime"), run)
-	write(at("next-overlay"), overlay(read(at("overlay")), bd, c))
+	write(at("next-overlay"), overlay(read(at("overlay")), bd, c, sr))
 	write(at("next-saved"), choices(read(at("saved")), live.Proxies, bd))
-	payload, e := json.Marshal(map[string]string{"payload": string(run)})
+	type reloadBody struct {
+		Payload string `json:"payload"`
+	}
+	payload, e := json.Marshal(reloadBody{string(run)})
 	check(e, "无法创建热加载请求")
 	write(at("reload.json"), payload)
-	old, e := json.Marshal(map[string]string{"payload": string(read(at("runtime")))})
+	old, e := json.Marshal(reloadBody{string(runtimeRaw)})
 	check(e, "无法创建回退请求")
 	write(at("rollback.json"), old)
 }

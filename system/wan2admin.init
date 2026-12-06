@@ -40,8 +40,7 @@ start_service() {
 }
 
 stop_service() {
-    pkill -f "uhttpd.*0\.0\.0\.0:7777" 2>/dev/null
-    pkill -f "uhttpd.*127\.0\.0\.1:17777" 2>/dev/null
+    pkill -f "uhttpd.*(0\.0\.0\.0:7777|127\.0\.0\.1:17777)" 2>/dev/null
 }
 
 reload_service() {

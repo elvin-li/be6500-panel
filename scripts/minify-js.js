@@ -7,10 +7,8 @@
 //   3. 代码区去行尾空白、折叠连续空行
 // 字符串 / 模板字面量（含 ${} 任意嵌套）/ 正则字面量逐字节保留。
 //
-// 为什么不用正则：模板字面量可嵌套（app.js 实测 66 处 `...${cond ? `x` : `y`}...`），
-// 无状态正则的 backtick 配对必然错位 —— 旧 perl 版实测把 20 个模板字面量的
-// 内容改掉了（空行折叠 / 行尾空白清理蚀进字符串值）。node --check 只查语法，
-// 查不出字符串内容损伤，必须靠正确的词法分析。
+// 模板字面量支持任意层级 `${...}` 嵌套，无状态正则无法正确配对反引号，
+// 必须通过栈式词法分析区分代码区与字面量区，确保空白与注释清理只作用于代码区。
 //
 // 正则 vs 除法判定：标准启发式 —— 前一个有效 token 是标识符/数字/)/]/字面量
 // 结尾时 `/` 是除法，否则（运算符、(、[、{、,、;、:、return 等关键字后）是
@@ -21,13 +19,22 @@ const fs = require('fs');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const n = src.length;
 
-// 输出分段：code 段可清理，literal 段逐字节保留
-const segs = [];
-let cur = '';
-function flushCode() { if (cur) { segs.push({ code: true, text: cur }); cur = ''; } }
+// 输出分段：codeChunks 合并清理后推入 out，literal 直接切片保留
+const out = [];
+const codeChunks = [];
+let codeStart = 0;
+
+function flushCode(end) {
+  if (end > codeStart) codeChunks.push(src.slice(codeStart, end));
+  if (codeChunks.length) {
+    out.push(codeChunks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{2,}/g, '\n'));
+    codeChunks.length = 0;
+  }
+  codeStart = end;
+}
+
 function pushLit(text) {
-  flushCode();
-  segs.push({ code: false, text });
+  out.push(text);
   // 字面量结束后 `/` 一律按除法处理（"a"/2、`x`.length/2、/re/.source/2）
   setSig(')'); lastWord = ''; prevIdent = false;
 }
@@ -58,7 +65,7 @@ function setSig(c) { prevSig = lastSig; lastSig = c; }
 // brace 是 ${} 内部的普通大括号深度（对象字面量等）
 const tplStack = [];
 let mode = 'code';    // 'code' | 'tpl'
-let lit = '';         // tpl 模式下累积的模板文本（含定界符）
+let litStart = 0;     // tpl 模式下当前模板片段起点
 
 let i = 0;
 while (i < n) {
@@ -66,41 +73,48 @@ while (i < n) {
   const d = i + 1 < n ? src[i + 1] : '';
 
   if (mode === 'tpl') {
-    if (c === '\\') { lit += c + d; i += 2; continue; }
+    if (c === '\\') { i += 2; continue; }
     if (c === '`') {
-      lit += c; i++;
+      i++;
       tplStack.pop();
-      pushLit(lit); lit = '';
+      pushLit(src.slice(litStart, i));
       mode = 'code';
+      codeStart = i;
       continue;
     }
     if (c === '$' && d === '{') {
-      lit += '${'; i += 2;
-      pushLit(lit); lit = '';
+      i += 2;
+      pushLit(src.slice(litStart, i));
       tplStack[tplStack.length - 1].inExpr = true;
       // ${ 后可直接跟正则（罕见但合法）
       setSig('('); lastWord = ''; prevIdent = false;
       mode = 'code';
+      codeStart = i;
       continue;
     }
-    lit += c; i++;
+    i++;
     continue;
   }
 
   // ===== code 模式 =====
 
   if (c === '/' && d === '/') {           // 行注释：删到行尾（换行保留）
+    if (i > codeStart) codeChunks.push(src.slice(codeStart, i));
     while (i < n && src[i] !== '\n') i++;
+    codeStart = i;
     continue;
   }
   if (c === '/' && d === '*') {           // 块注释 → 单空格
+    if (i > codeStart) codeChunks.push(src.slice(codeStart, i));
     const end = src.indexOf('*/', i + 2);
     i = end === -1 ? n : end + 2;
-    cur += ' ';
+    codeChunks.push(' ');
+    codeStart = i;
     continue;
   }
 
   if (c === '"' || c === "'") {           // 字符串字面量
+    flushCode(i);
     let j = i + 1;
     while (j < n) {
       if (src[j] === '\\') { j += 2; continue; }
@@ -109,18 +123,21 @@ while (i < n) {
     }
     pushLit(src.slice(i, j));
     i = j;
+    codeStart = i;
     continue;
   }
 
   if (c === '`') {                        // 模板字面量开始（可能嵌套在 ${} 内）
-    flushCode();
+    flushCode(i);
     tplStack.push({ inExpr: false, brace: 0 });
-    lit = '`'; i++;
+    litStart = i;
+    i++;
     mode = 'tpl';
     continue;
   }
 
   if (c === '/' && regexAllowed()) {      // 正则字面量
+    flushCode(i);
     let j = i + 1, inClass = false;
     while (j < n) {
       const ch = src[j];
@@ -134,6 +151,7 @@ while (i < n) {
     while (j < n && /[a-z]/i.test(src[j])) j++;   // flags
     pushLit(src.slice(i, j));
     i = j;
+    codeStart = i;
     continue;
   }
 
@@ -141,22 +159,23 @@ while (i < n) {
   if (c === '{') {
     if (top && top.inExpr) top.brace++;
     setSig(c); lastWord = ''; prevIdent = false;
-    cur += c; i++;
+    i++;
     continue;
   }
   if (c === '}') {
     if (top && top.inExpr) {
       if (top.brace === 0) {              // 关闭 ${} → 回到模板文本
+        flushCode(i);
         top.inExpr = false;
-        flushCode();
-        lit = '}'; i++;
+        litStart = i;
+        i++;
         mode = 'tpl';
         continue;
       }
       top.brace--;
     }
     setSig(c); lastWord = ''; prevIdent = false;
-    cur += c; i++;
+    i++;
     continue;
   }
 
@@ -164,23 +183,17 @@ while (i < n) {
     if (!prevIdent) wordIsProp = lastSig === '.';
     lastWord = prevIdent ? lastWord + c : c;
     prevIdent = true; setSig(c);
-    cur += c; i++;
+    i++;
     continue;
   }
   if (/\s/.test(c)) {
     prevIdent = false;
-    cur += c; i++;
+    i++;
     continue;
   }
   prevIdent = false; setSig(c);
-  cur += c; i++;
+  i++;
 }
-flushCode();
+if (mode === 'code') flushCode(n);
 
-// 空白清理只作用于代码段；字面量段原样
-const out = segs
-  .map(s => (s.code ? s.text.replace(/[ \t]+\n/g, '\n').replace(/\n{2,}/g, '\n') : s.text))
-  .join('')
-  .replace(/^\s+/, '');
-
-process.stdout.write(out);
+process.stdout.write(out.join('').replace(/^\s+/, ''));

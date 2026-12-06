@@ -36,14 +36,14 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/be6500-stage.XXXXXX")"
 trap 'rm -rf "$_EXT" "$STAGE"' EXIT
 mkdir -p "$STAGE/frontend" "$STAGE/backend" "$STAGE/system/central-hub"
 
-"$ROOT_DIR/scripts/minify.sh" "$ROOT_DIR/frontend/index.html" "$STAGE/frontend/index.html"
-"$ROOT_DIR/scripts/minify.sh" "$ROOT_DIR/frontend/style.css"  "$STAGE/frontend/style.css"
-"$ROOT_DIR/scripts/minify.sh" "$ROOT_DIR/frontend/app.js"     "$STAGE/frontend/app.js"
-cp "$ROOT_DIR/frontend/qrcode.js" "$STAGE/frontend/qrcode.js"
+for f in index.html style.css app.js qrcode.js; do
+    "$ROOT_DIR/scripts/minify.sh" "$ROOT_DIR/frontend/$f" "$STAGE/frontend/$f"
+done
 
 if command -v node >/dev/null 2>&1; then
     node --check "$STAGE/frontend/app.js"
-    echo "  ✓ 压缩后 app.js node --check OK"
+    node --check "$STAGE/frontend/qrcode.js"
+    echo "  ✓ 压缩后 app.js / qrcode.js node --check OK"
 fi
 
 ASSET_VER=$(cat "$STAGE/frontend/app.js" "$STAGE/frontend/style.css" "$STAGE/frontend/qrcode.js" | shasum | cut -c1-8)
@@ -73,7 +73,7 @@ cp "$ROOT_DIR/LICENSE" "$STAGE/LICENSE"
 
 mkdir -p "$ROOT_DIR/dist"
 OUT_TGZ="$ROOT_DIR/dist/be6500-panel-arm64.tar.gz"
-(cd "$STAGE" && COPYFILE_DISABLE=1 tar -czf "$OUT_TGZ" frontend backend system LICENSE)
+(cd "$STAGE" && COPYFILE_DISABLE=1 GZIP=-9 tar -czf "$OUT_TGZ" frontend backend system LICENSE)
 (cd "$ROOT_DIR/dist" && shasum -a 256 be6500-panel-arm64.tar.gz > SHA256SUMS)
 echo "  ✓ $OUT_TGZ ($(wc -c < "$OUT_TGZ" | tr -d ' ') bytes)"
 cat "$ROOT_DIR/dist/SHA256SUMS"

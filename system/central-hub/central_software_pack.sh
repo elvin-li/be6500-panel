@@ -8,7 +8,6 @@ DEFAULT_IMAGE=/data/central/default_image.tar.xz
 PLATFORM_CONFIG=/etc/central_software_pack/platform.conf
 EXTERNAL_SOCK_DIR=/tmp/miot_central
 CONTAINER_DATA_DIR=/data/other/central
-FIRST_START_AFTER_OTA=$([ -f /tmp/.post_ota_boot ] && [ ! -f /tmp/.central_software_pack_tried_update ] && echo "Y")
 EXTRA_CONTINAER_OPTIONS="--memory=256m --cpus=1"
 RUNC_MGR="/data/usr/optimize/central-runc.sh"
 DISABLE_FLAG="/data/usr/optimize/.disable-runc-central"
@@ -28,7 +27,7 @@ central_software_pack_start() {
         sleep "$1"
     fi
     mkdir -p "$EXTERNAL_SOCK_DIR" "$CONTAINER_DATA_DIR"
-    if [ -n "$FIRST_START_AFTER_OTA" ]; then
+    if [ -f /tmp/.post_ota_boot ] && [ ! -f /tmp/.central_software_pack_tried_update ]; then
         touch /tmp/.central_software_pack_tried_update
         echo "Try update image after ota reboot"
         miot_centralctld_hook.sh update "$DEFAULT_IMAGE" host_path && exit 0

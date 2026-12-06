@@ -21,13 +21,25 @@ MERGED="$RUN_BASE/merged"
 CONTAINER="miot_central"
 IMAGE_NAME="micr.cloud.mioffice.cn/central_software_pack/central_software_pack"
 DISABLE_FLAG="$BASE/.disable-runc-central"
+ORIG_CHECK_BAK="$BASE/orig_02_check_central.sh"
 LOCK_FILE="/tmp/central-runc.lock"
 OTA_LOCK="/tmp/centralctl_update.lock"
 
 logi() { logger -t central-runc "$*"; echo "[central-runc] $*"; }
 
-get_uptime_sec() {
-    awk -F. '{print $1}' /proc/uptime 2>/dev/null || echo 999
+read_uptime_sec() {
+    UP_SEC=""
+    { read -r UP_SEC _ < /proc/uptime; } 2>/dev/null
+    UP_SEC=${UP_SEC%%.*}
+    case "$UP_SEC" in ''|*[!0-9]*) UP_SEC=999 ;; esac
+}
+
+read_line() {
+    _RL="$2"
+    if [ -f "$1" ]; then
+        _RL=""
+        { read -r _RL < "$1"; } 2>/dev/null
+    fi
 }
 
 is_running() {
@@ -41,8 +53,7 @@ ota_in_progress() {
 }
 
 mi_docker_boot_verifying() {
-    pgrep -f "S96mi_docker" >/dev/null 2>&1 && return 0
-    return 1
+    pgrep -f "S96mi_docker" >/dev/null 2>&1
 }
 
 patch_mi_docker_gogc() {
@@ -54,6 +65,10 @@ patch_mi_docker_gogc() {
 
 install_hooks() {
     patch_mi_docker_gogc
+    if [ -f /etc/periodic/02_check_central.sh ] && [ ! -f "$ORIG_CHECK_BAK" ] && ! grep -q "central-runc" /etc/periodic/02_check_central.sh 2>/dev/null; then
+        cp -p /etc/periodic/02_check_central.sh "$ORIG_CHECK_BAK"
+        logi "backed up factory /etc/periodic/02_check_central.sh"
+    fi
     if [ -f "$BASE/02_check_central.sh" ] && ! cmp -s "$BASE/02_check_central.sh" /etc/periodic/02_check_central.sh; then
         cp -f "$BASE/02_check_central.sh" /etc/periodic/02_check_central.sh
         chmod 755 /etc/periodic/02_check_central.sh
@@ -73,10 +88,14 @@ uninstall_hooks() {
             logi "unmounted /usr/bin/$s"
         fi
     done
-    if [ -f "$BASE/bak-20261130/etc__periodic__02_check_central.sh" ]; then
-        cp -f "$BASE/bak-20261130/etc__periodic__02_check_central.sh" /etc/periodic/02_check_central.sh
+    if [ -f "$ORIG_CHECK_BAK" ]; then
+        cp -f "$ORIG_CHECK_BAK" /etc/periodic/02_check_central.sh
         chmod 755 /etc/periodic/02_check_central.sh
-        logi "restored stock /etc/periodic/02_check_central.sh"
+        logi "restored factory /etc/periodic/02_check_central.sh"
+    elif [ -f /rom/etc/periodic/02_check_central.sh ]; then
+        cp -f /rom/etc/periodic/02_check_central.sh /etc/periodic/02_check_central.sh
+        chmod 755 /etc/periodic/02_check_central.sh
+        logi "restored /rom stock /etc/periodic/02_check_central.sh"
     fi
 }
 
@@ -86,7 +105,7 @@ sync_rootfs_if_docker_newer() {
     [ -S /var/run/docker.sock ] || return 0
     dk_tag=$(/data/docker/docker image ls "$IMAGE_NAME" --format '{{.Tag}}' 2>/dev/null | head -n 1)
     [ -n "$dk_tag" ] || return 0
-    cur_tag=$(cat "$VER_FILE" 2>/dev/null || true)
+    read_line "$VER_FILE" ""; cur_tag="$_RL"
     if [ ! -x "$ROOTFS/bin/busybox" ] || [ "$dk_tag" != "$cur_tag" ]; then
         logi "docker image tag ($dk_tag) != rootfs ($cur_tag), syncing rootfs..."
         export_from_docker || logi "WARN: rootfs sync failed, keeping existing rootfs ($cur_tag)"
@@ -135,8 +154,9 @@ start_docker_wait() {
 
 export_from_docker() {
     IMG_LINE=$(/data/docker/docker image ls "$IMAGE_NAME" --format '{{.ID}} {{.Tag}}' 2>/dev/null | head -n 1)
-    IMG_ID=$(echo "$IMG_LINE" | awk '{print $1}')
-    IMG_TAG=$(echo "$IMG_LINE" | awk '{print $2}')
+    IMG_ID=${IMG_LINE%% *}
+    IMG_TAG=${IMG_LINE#"$IMG_ID"}
+    IMG_TAG=${IMG_TAG# }
     [ -n "$IMG_ID" ] || { logi "ERROR: no $IMAGE_NAME image in docker"; return 1; }
     logi "exporting image $IMG_ID ($IMG_TAG) -> $ROOTFS..."
     rm -rf "${ROOTFS}.new"
@@ -177,6 +197,14 @@ EOF_HOSTS
 EOF_JSON
 }
 
+cleanup_runc_state() {
+    "$RUNC" --root "$RUNC_ROOT" delete -f "$CONTAINER" >/dev/null 2>&1 || true
+    if grep -q " $MERGED " /proc/mounts 2>/dev/null; then
+        umount "$MERGED" 2>/dev/null || umount -l "$MERGED" 2>/dev/null || true
+    fi
+    rm -rf "$RUN_BASE"
+}
+
 do_stop() {
     if is_running; then
         logi "stopping runc $CONTAINER..."
@@ -192,11 +220,7 @@ do_stop() {
             sleep 1
         fi
     fi
-    "$RUNC" --root "$RUNC_ROOT" delete -f "$CONTAINER" >/dev/null 2>&1 || true
-    if grep -q " $MERGED " /proc/mounts 2>/dev/null; then
-        umount "$MERGED" 2>/dev/null || umount -l "$MERGED" 2>/dev/null || true
-    fi
-    rm -rf "$RUN_BASE"
+    cleanup_runc_state
 }
 
 do_start() {
@@ -207,6 +231,12 @@ do_start() {
         logi "ERROR: $ROOTFS missing /bin/busybox"
         return 1
     fi
+    for _hp in /etc/central_software_pack/platform.conf /etc/localtime /etc/timezone; do
+        if [ ! -e "$_hp" ]; then
+            logi "ERROR: missing host bind path $_hp (OTA layout may have changed)"
+            return 1
+        fi
+    done
     mkdir -p /tmp/miot_central /data/other/central "$RUNC_ROOT"
     i=0
     while [ ! -S /var/run/mdnsd ] && [ $i -lt 20 ]; do
@@ -215,11 +245,7 @@ do_start() {
     done
     [ -S /var/run/mdnsd ] || { logi "ERROR: /var/run/mdnsd missing"; return 1; }
 
-    "$RUNC" --root "$RUNC_ROOT" delete -f "$CONTAINER" >/dev/null 2>&1 || true
-    if grep -q " $MERGED " /proc/mounts 2>/dev/null; then
-        umount "$MERGED" 2>/dev/null || umount -l "$MERGED" 2>/dev/null || true
-    fi
-    rm -rf "$RUN_BASE"
+    cleanup_runc_state
     mkdir -p "$RUN_BASE/upper" "$RUN_BASE/work" "$MERGED" "$BUNDLE"
 
     mount -t overlay overlay -o "lowerdir=$ROOTFS,upperdir=$RUN_BASE/upper,workdir=$RUN_BASE/work" "$MERGED" || {
@@ -237,9 +263,10 @@ do_start() {
     fi
 
     i=0
-    while [ $i -lt 15 ]; do
+    while [ $i -lt 25 ]; do
         if is_running && [ -S /tmp/miot_central/bridge_service.sock ]; then
-            logi "runc $CONTAINER UP after ${i}s (ver=$(cat "$VER_FILE" 2>/dev/null))"
+            read_line "$VER_FILE" ""
+            logi "runc $CONTAINER UP after ${i}s (ver=$_RL)"
             return 0
         fi
         sleep 1
@@ -263,8 +290,8 @@ do_ensure() {
 
     # Guard against */10 cron apply.sh firing mid-boot before S99boot_check,
     # S96mi_docker verify_extra_mtd, and auto_vlan network restart finish!
-    up=$(get_uptime_sec)
-    if [ ! -f /tmp/boot_check_done ] || [ "${up:-999}" -lt 135 ] 2>/dev/null || mi_docker_boot_verifying; then
+    read_uptime_sec
+    if [ ! -f /tmp/boot_check_done ] || [ "$UP_SEC" -lt 135 ] 2>/dev/null || mi_docker_boot_verifying; then
         return 0
     fi
 
@@ -320,14 +347,14 @@ do_boot_ensure() {
     #    - no post-OTA update lock held
     i=0
     while [ $i -lt 180 ]; do
-        up=$(get_uptime_sec)
+        read_uptime_sec
         if [ -f /tmp/boot_check_done ] && \
            [ -s /tmp/central.digest ] && \
            ! mi_docker_boot_verifying && \
            [ -S /var/run/mdnsd ] && \
            pidof miotcentralctld >/dev/null 2>&1 && \
            ip -4 addr show dev br-lan 2>/dev/null | grep -q 'inet ' && \
-           [ "${up:-0}" -ge 135 ] 2>/dev/null && \
+           [ "$UP_SEC" -ge 135 ] 2>/dev/null && \
            ! ota_in_progress; then
             break
         fi
@@ -367,11 +394,11 @@ do_rollback() {
 detect_mihub() {
     loc_run=false
     is_running && loc_run=true
-    ver=$(cat "$VER_FILE" 2>/dev/null || echo unknown)
+    read_line "$VER_FILE" "unknown"; ver="$_RL"
     role=secondary
     active_ip=""
     if [ "$loc_run" = "true" ]; then
-        if "$RUNC" --root "$RUNC_ROOT" exec "$CONTAINER" busybox ps </dev/null 2>/dev/null | grep -v secondary | grep -q "/usr/sbin/nginx -c"; then
+        if "$RUNC" --root "$RUNC_ROOT" exec "$CONTAINER" busybox ps </dev/null 2>/dev/null | awk '!/secondary/ && /\/usr\/sbin\/nginx -c/{f=1; exit} END{exit !f}'; then
             role=primary
             active_ip=127.0.0.1
         fi
@@ -381,7 +408,7 @@ detect_mihub() {
         [ -n "$peer" ] && active_ip="$peer"
     fi
     if [ -z "$active_ip" ] && [ -f /tmp/mihub_last_primary_ip ]; then
-        active_ip=$(cat /tmp/mihub_last_primary_ip 2>/dev/null)
+        read_line /tmp/mihub_last_primary_ip ""; active_ip="$_RL"
     fi
     [ -z "$active_ip" ] && active_ip=127.0.0.1
     [ "$active_ip" != "127.0.0.1" ] && printf '%s\n' "$active_ip" > /tmp/mihub_last_primary_ip 2>/dev/null || true
@@ -393,7 +420,7 @@ sync_mihub_upstream() {
     _role=$1; _aip=$2
     case "$_aip" in *[!0-9.]*|"") _aip=127.0.0.1 ;; esac
     LOC_F=/tmp/nginx-mihub-loc.conf
-    CUR_TARGET=$(cat /tmp/mihub_active_upstream 2>/dev/null || true)
+    read_line /tmp/mihub_active_upstream ""; CUR_TARGET="$_RL"
     if [ "$CUR_TARGET" = "$_aip:8086" ] && [ -s "$LOC_F" ]; then
         return 0
     fi
@@ -454,7 +481,8 @@ case "$cmd" in
         ;;
     status)
         if is_running; then
-            echo "runc miot_central: RUNNING (ver=$(cat "$VER_FILE" 2>/dev/null))"
+            read_line "$VER_FILE" ""
+            echo "runc miot_central: RUNNING (ver=$_RL)"
             "$RUNC" --root "$RUNC_ROOT" exec "$CONTAINER" busybox ps </dev/null 2>/dev/null | head -n 40
         else
             echo "runc miot_central: STOPPED"

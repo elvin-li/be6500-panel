@@ -2,17 +2,29 @@
 # 2026-11-30 Tier 2 runc-aware central hub watchdog (replaces /etc/periodic/02_check_central.sh)
 
 [ "$1" != "5min" ] && exit 0
-[ "$(cat /proc/xiaoqiang/ft_mode 2>/dev/null)" = "1" ] && exit 0
-[ "$(awk -F. '{print $1}' /proc/uptime 2>/dev/null || echo 0)" -lt "600" ] && exit 0
+_ft=""
+{ read -r _ft < /proc/xiaoqiang/ft_mode; } 2>/dev/null
+[ "$_ft" = "1" ] && exit 0
+_up=0
+{ read -r _up _ < /proc/uptime; } 2>/dev/null
+_up=${_up%%.*}
+[ "${_up:-0}" -lt 600 ] 2>/dev/null && exit 0
 [ "$(uci -q get miio_ot.ot.bound)" != "1" ] && exit 0
-[ -n "$(pidof central_software_pack.sh)" ] && exit 0
+pidof central_software_pack.sh >/dev/null 2>&1 && exit 0
+
+RUNC_MGR="/data/usr/optimize/central-runc.sh"
+DISABLE_FLAG="/data/usr/optimize/.disable-runc-central"
+
+use_runc() {
+    [ ! -f "$DISABLE_FLAG" ] && [ -x "$RUNC_MGR" ]
+}
 
 count=$(nvram get other_format_count)
 [ -z "$count" ] && count=0
 
 central_alive() {
-    if [ ! -f /data/usr/optimize/.disable-runc-central ] && [ -x /data/usr/optimize/central-runc.sh ]; then
-        /data/usr/optimize/central-runc.sh is_running && return 0
+    if use_runc; then
+        "$RUNC_MGR" is_running && return 0
     fi
     [ -S /var/run/docker.sock ] && /data/docker/docker ps 2>/dev/null | grep -qsw miot_central && return 0
     return 1
@@ -27,17 +39,17 @@ for i in 1 2 3; do
         }
         exit 0
     fi
-    if [ "$i" -eq 1 ] && [ ! -f /data/usr/optimize/.disable-runc-central ] && [ -x /data/usr/optimize/central-runc.sh ]; then
+    if [ "$i" -eq 1 ] && use_runc; then
         logger -t 02_check_central "miot_central down in runc mode, attempting self-heal"
-        /data/usr/optimize/central-runc.sh start >/dev/null 2>&1 || true
+        "$RUNC_MGR" start >/dev/null 2>&1 || true
     fi
     sleep 20
 done
 
 # Fail-safe: fall back to stock mi_docker rather than triggering flash erase!
-if [ ! -f /data/usr/optimize/.disable-runc-central ] && [ -x /data/usr/optimize/central-runc.sh ]; then
+if use_runc; then
     logger -t 02_check_central "runc self-heal failed, falling back to stock mi_docker"
-    /data/usr/optimize/central-runc.sh rollback_to_docker >/dev/null 2>&1 && exit 0
+    "$RUNC_MGR" rollback_to_docker >/dev/null 2>&1 && exit 0
 fi
 
 count=$((count + 1))

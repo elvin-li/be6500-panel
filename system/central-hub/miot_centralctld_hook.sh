@@ -13,20 +13,18 @@ DISABLE_FLAG="/data/usr/optimize/.disable-runc-central"
 centralctl_hook_parse_version(){
     echo "$1" | sed -n 's/^[^0-9]*\([0-9]\+\.[0-9]\+\.[0-9]\+\).*$/\1/p'
 }
-centralctl_hook_version_get_major(){ echo "$1" | sed -n 's/^\([0-9]\+\)\.[0-9]\+\.[0-9]\+$/\1/p'; }
-centralctl_hook_version_get_minor(){ echo "$1" | sed -n 's/^[0-9]\+\.\([0-9]\+\)\.[0-9]\+$/\1/p'; }
-centralctl_hook_version_get_revision(){ echo "$1" | sed -n 's/^[0-9]\+\.[0-9]\+\.\([0-9]\+\)$/\1/p'; }
 
 centralctl_hook_compare_version(){
-    v1_maj=$(centralctl_hook_version_get_major "$1"); v2_maj=$(centralctl_hook_version_get_major "$2")
-    [ "$v1_maj" -gt "$v2_maj" ] && echo "1" && return
-    [ "$v2_maj" -gt "$v1_maj" ] && echo "-1" && return
-    v1_min=$(centralctl_hook_version_get_minor "$1"); v2_min=$(centralctl_hook_version_get_minor "$2")
-    [ "$v1_min" -gt "$v2_min" ] && echo "1" && return
-    [ "$v2_min" -gt "$v1_min" ] && echo "-1" && return
-    v1_rev=$(centralctl_hook_version_get_revision "$1"); v2_rev=$(centralctl_hook_version_get_revision "$2")
-    [ "$v1_rev" -gt "$v2_rev" ] && echo "1" && return
-    [ "$v2_rev" -gt "$v1_rev" ] && echo "-1" && return
+    _old_ifs="$IFS"
+    IFS='.'
+    set -- $1 $2
+    IFS="$_old_ifs"
+    [ "$1" -gt "$4" ] && { echo "1"; return; }
+    [ "$4" -gt "$1" ] && { echo "-1"; return; }
+    [ "$2" -gt "$5" ] && { echo "1"; return; }
+    [ "$5" -gt "$2" ] && { echo "-1"; return; }
+    [ "$3" -gt "$6" ] && { echo "1"; return; }
+    [ "$6" -gt "$3" ] && { echo "-1"; return; }
     echo "0"
 }
 
@@ -76,14 +74,17 @@ if [ "$?" -eq "0" ]; then
     }
 
     if [ "$runc_mode" = "1" ] && [ -s "$VER_FILE" ]; then
-        version_old=$(cat "$VER_FILE")
+        version_old=""
+        { read -r version_old < "$VER_FILE"; } 2>/dev/null
     else
         version_old=$(docker image ls "$IMAGE_NAME" | sed -n '2s/\S\+\s\+\(\S\+\)\s\+.*/\1/p')
     fi
 
     package="$1"
     if [ "$2" != "host_path" ]; then
-        package=$(echo "$1" | sed "s/^\/data\//\/data\/other\/central\//")
+        case "$1" in
+            /data/*) package="/data/other/central/${1#/data/}" ;;
+        esac
     fi
     result=$(docker load -i "$package" -q)
     if [ $? -ne 0 ]; then
@@ -92,7 +93,7 @@ if [ "$?" -eq "0" ]; then
         exit 1
     fi
     echo "$result"
-    version=$(echo "$result" | sed "s/^.*micr\.cloud\.mioffice\.cn\/central_software_pack\/central_software_pack://")
+    version=${result##*micr.cloud.mioffice.cn/central_software_pack/central_software_pack:}
     if [ "$2" != "host_path" ]; then
         rm -f "$package"
     fi

@@ -23,16 +23,17 @@ if uci -q get firewall.wan2admin.path >/dev/null 2>&1; then
     uci commit firewall >/dev/null 2>&1 || true
 fi
 
-if [ -f /etc/crontabs/root ]; then
-    awk '!/wan2admin-cron|central-runc\.sh/' /etc/crontabs/root > /tmp/.cron.uninst.$$ 2>/dev/null && \
-        mv /tmp/.cron.uninst.$$ /etc/crontabs/root || rm -f /tmp/.cron.uninst.$$
+strip_lines() {
+    [ -f "$1" ] || return 1
+    _tmp="/tmp/.uninst.$$"
+    awk -v pat="$2" '$0 !~ pat' "$1" > "$_tmp" 2>/dev/null && mv "$_tmp" "$1" || { rm -f "$_tmp"; return 1; }
+}
+
+if strip_lines /etc/crontabs/root 'wan2admin-cron|central-runc[.]sh'; then
     /etc/init.d/cron restart >/dev/null 2>&1 || true
 fi
 
-if [ -f /data/auto_start.sh ]; then
-    awk '!/wan2admin_init\.sh|central-runc\.sh/' /data/auto_start.sh > /tmp/.as.uninst.$$ 2>/dev/null && \
-        mv /tmp/.as.uninst.$$ /data/auto_start.sh || rm -f /tmp/.as.uninst.$$
-fi
+strip_lines /data/auto_start.sh 'wan2admin_init[.]sh|central-runc[.]sh' || true
 
 rm -rf /data/usr/www /data/wan2admin_init.sh /etc/init.d/wan2admin \
     /data/usr/bin/provider-sync /data/usr/bin/shellcrash-align.sh /data/usr/bin/wan2admin-cron.sh \

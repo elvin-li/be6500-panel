@@ -69,8 +69,7 @@ start_service() {
 }
 
 stop_service() {
-    pkill -f "uhttpd.*0\.0\.0\.0:7777" 2>/dev/null
-    pkill -f "uhttpd.*127\.0\.0\.1:17777" 2>/dev/null
+    pkill -f "uhttpd.*(0\.0\.0\.0:7777|127\.0\.0\.1:17777)" 2>/dev/null
 }
 
 reload_service() {
@@ -89,24 +88,40 @@ INITEOF
     fi
     rm -f "$TMP_INIT"
     [ -x "$INIT" ] || chmod +x "$INIT"
-    ls /etc/rc.d/S*wan2admin >/dev/null 2>&1 || "$INIT" enable >/dev/null 2>&1 || true
+    _rc_enabled=0
+    for _s in /etc/rc.d/S*wan2admin; do
+        [ -e "$_s" ] || [ -L "$_s" ] && { _rc_enabled=1; break; }
+    done
+    [ "$_rc_enabled" = 1 ] || "$INIT" enable >/dev/null 2>&1 || true
+}
+
+safe_append_line() {
+    _SAF="$1"
+    _SAL="$2"
+    _SAC="$3"
+    _SZ=""
+    [ -f "$_SAF" ] && {
+        _SZ=$(wc -c < "$_SAF" 2>/dev/null)
+        case "$_SZ" in ""|*[!0-9]*) _SZ="?" ;; esac
+    }
+    [ -s "$_SAF" ] && [ -n "$(tail -c 1 "$_SAF" 2>/dev/null)" ] && echo >> "$_SAF"
+    if printf '%s\n' "$_SAL" >> "$_SAF"; then
+        return 0
+    fi
+    case "$_SZ" in
+        "") rm -f "$_SAF" 2>/dev/null ;;
+        *[!0-9]*) ;;
+        *) dd if=/dev/null of="$_SAF" bs=1 seek="$_SZ" 2>/dev/null ;;
+    esac
+    log "$_SAC: append failed (disk full?), rolled back"
+    return 1
 }
 
 ensure_cron() {
     mkdir -p /etc/crontabs
     if ! grep -q "wan2admin-cron" /etc/crontabs/root 2>/dev/null; then
-        _CSZ=""
-        [ -f /etc/crontabs/root ] && { _CSZ=$(wc -c < /etc/crontabs/root 2>/dev/null); case "$_CSZ" in "") _CSZ="?" ;; *[!0-9]*) _CSZ="?" ;; esac; }
-        [ -s /etc/crontabs/root ] && [ -n "$(tail -c 1 /etc/crontabs/root 2>/dev/null)" ] && echo >> /etc/crontabs/root
-        if echo "* * * * * $CRON_SCRIPT >/dev/null 2>&1" >> /etc/crontabs/root; then
+        if safe_append_line /etc/crontabs/root "* * * * * $CRON_SCRIPT >/dev/null 2>&1" "ensure_cron"; then
             /etc/init.d/cron restart >/dev/null 2>&1 || true
-        else
-            case "$_CSZ" in
-                "") rm -f /etc/crontabs/root 2>/dev/null ;;
-                *[!0-9]*) ;;
-                *) dd if=/dev/null of=/etc/crontabs/root bs=1 seek="$_CSZ" 2>/dev/null ;;
-            esac
-            log "ensure_cron: crontab append failed (disk full?), rolled back"
         fi
     fi
 }
@@ -121,7 +136,7 @@ ensure_firewall_include() {
     uci set firewall.wan2admin.path="/data/wan2admin_init.sh"
     uci set firewall.wan2admin.enabled="1"
     _FWS="/tmp/wan2admin_ucisnap.fw.$$"
-    true > "$_FWS" 2>/dev/null
+    : > "$_FWS" 2>/dev/null
     chmod 600 "$_FWS" 2>/dev/null
     cat /etc/config/firewall >> "$_FWS" 2>/dev/null
     _FWPRE=$(uci -q show firewall 2>/dev/null | grep -c '^firewall\.')
@@ -156,17 +171,7 @@ ensure_auto_start() {
         ' /data/auto_start.sh > "$TMP" && mv "$TMP" /data/auto_start.sh
         rm -f "$TMP"
     else
-        _ASZ=""
-        [ -f /data/auto_start.sh ] && { _ASZ=$(wc -c < /data/auto_start.sh 2>/dev/null); case "$_ASZ" in "") _ASZ="?" ;; *[!0-9]*) _ASZ="?" ;; esac; }
-        [ -s /data/auto_start.sh ] && [ -n "$(tail -c 1 /data/auto_start.sh 2>/dev/null)" ] && echo >> /data/auto_start.sh
-        if ! echo "/data/wan2admin_init.sh check >/dev/null 2>&1 & # wan2admin" >> /data/auto_start.sh; then
-            case "$_ASZ" in
-                "") rm -f /data/auto_start.sh 2>/dev/null ;;
-                *[!0-9]*) ;;
-                *) dd if=/dev/null of=/data/auto_start.sh bs=1 seek="$_ASZ" 2>/dev/null ;;
-            esac
-            log "ensure_auto_start: append failed (disk full?), rolled back"
-        fi
+        safe_append_line /data/auto_start.sh "/data/wan2admin_init.sh check >/dev/null 2>&1 & # wan2admin" "ensure_auto_start" || true
     fi
     [ -x /data/auto_start.sh ] || chmod +x /data/auto_start.sh 2>/dev/null || true
 }
@@ -217,16 +222,8 @@ start_panel() {
 }
 
 case "$1" in
-    install)
-        write_init
-        ensure_cron
-        ensure_firewall_include
-        ensure_auto_start
-        restore_wan2_dnsmasq
-        start_panel
-        ;;
-    start|check|"")
-        if [ -f /data/usr/wan2admin_persist.off ]; then
+    install|start|check|"")
+        if [ "$1" != "install" ] && [ -f /data/usr/wan2admin_persist.off ]; then
             log "persist disabled, skip"
             exit 0
         fi

@@ -125,13 +125,7 @@ body {
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover { background: var(--text-3); }
-/* 扁平：用 border 区分层级，去掉 transform/shadow 动画（更低端机也流畅） */
-.card { transition: border-color .12s; }
-.card:hover { border-color: var(--border-2); }
-.stat { transition: border-color .12s; }
-.stat:hover { border-color: var(--accent); }
-tbody tr { transition: background .1s; }
-button, .btn { transition: background .12s, border-color .12s; }
+/* 交互反馈与基础控件状态 */
 button:hover:not(:disabled), .btn:hover { background: var(--bg-3); }
 button:active:not(:disabled), .btn:active { background: var(--border); }
 .nav a { position: relative; }
@@ -145,37 +139,22 @@ button:active:not(:disabled), .btn:active { background: var(--border); }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .5; } }
 .tag.ok .dot, .tag.bad .dot, .tag.warn .dot { animation: pulse 2s infinite; }
 
-/* 数字 monospace + 表格条纹（用主题变量，亮暗都准） */
+/* 等宽数字对齐 */
 .stat .value { font-variant-numeric: tabular-nums; }
 table { font-variant-numeric: tabular-nums; }
-tbody tr:nth-child(odd) { background: var(--table-row); }
-tbody tr:hover { background: var(--border); }
 
 /* 主内容区淡入 */
 .main { animation: contentFade .2s ease-out; }
 @keyframes contentFade { from { opacity: 0; transform: translateY(2px); } }
 
-/* 加载 spinner */
-.spinner {
-  border-color: var(--bg-3);
-  border-top-color: var(--accent);
-  border-right-color: var(--accent);
-}
-
-/* 输入聚焦 ring — 用主题 green-bg 兜底 */
+/* 输入聚焦 ring */
 input:focus, select:focus, textarea:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: var(--focus);
 }
 
-/* 卡片：扁平（仅 border） */
-.card { box-shadow: none; }
-
-/* hint 内联 code */
-.hint code { background: var(--bg-3); color: var(--accent); }
-
-/* 大数字 hover */
+/* 默认数值卡 hover 高亮 */
 .stat:not(.green):not(.red):not(.orange):hover .value { color: var(--accent); transition: color .12s; }
 
 a { color: var(--accent); text-decoration: none; }
@@ -315,11 +294,6 @@ pre {
   font-size: 14px;
   font-family: inherit;
   transition: border-color .15s, box-shadow .15s;
-}
-.login-box input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: var(--focus);
 }
 .login-box .pw-toggle {
   position: absolute;
@@ -605,7 +579,9 @@ svg.i-lg { width: 22px; height: 22px; flex-shrink: 0; vertical-align: middle; co
   margin-bottom: 12px;
   box-shadow: var(--shadow-sm);
   overflow: hidden;
+  transition: border-color .12s;
 }
+.card:hover { border-color: var(--border-2); }
 .card.compact { padding: 12px 14px; }
 .card > .divider:last-child { display: none; }
 
@@ -701,17 +677,7 @@ input:disabled, select:disabled, textarea:disabled {
   color: var(--text-3);
   background: var(--bg-3);
 }
-/* R157: iOS/iPadOS Safari 聚焦 font-size <16px 的表单控件会自动放大视口，
-   且失焦后不回弹 — 用户每次点输入框（登录密码框是每个会话的第一个交互）
-   都被强制放大，必须手动捏合缩小（WebKit 文档化行为，阈值恰为 16px；
-   R156 已给复制用临时 textarea 按此加 12pt，真正的表单输入却全部 <16px：
-   全局 13px / 登录框 14px / 两处内联 12px）。
-   触屏媒体特征 (hover:none)+(pointer:coarse) 精准圈定手机/平板 —— 桌面
-   （鼠标指针）完全不匹配，零桌面回归；@supports (-webkit-touch-callout)
-   方案被否：桌面 macOS Safari 同为 WebKit 也可能匹配（@supports 只验
-   语法识别）。!important 是必须的：要压过 .login-box 的 14px（更高
-   特异性）与 #import-conf / #proc-filter 的内联 font-size:12px。
-   Android 无此缩放行为，16px 恰是移动表单推荐字号，无副作用 */
+/* 触屏设备（如 iOS/iPadOS Safari）保持 >=16px，避免聚焦表单控件时自动放大视口 */
 @media (hover: none) and (pointer: coarse) {
   input, select, textarea { font-size: 16px !important; }
 }
@@ -778,9 +744,6 @@ button.small.active { background: var(--accent-2); color: #fff; border-color: va
 
 /* ============ 行/列布局 ============ */
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.row.center { justify-content: center; }
-.row.between { justify-content: space-between; }
-.row.end { justify-content: flex-end; }
 
 /* ============ 表格 ============ */
 table {
@@ -807,6 +770,7 @@ th {
   letter-spacing: .04em;
   background: var(--bg-3);
 }
+tbody tr { transition: background .1s; }
 tbody tr:nth-child(odd) { background: var(--table-row); }
 tbody tr:hover { background: var(--bg-3); }
 tbody tr:last-child td { border-bottom: 0; }
@@ -940,18 +904,18 @@ td code {
   .sidebar { width: 64px; flex-shrink: 0; }
   .sidebar .logo { padding: 0 10px 14px; justify-content: center; }
   .brand-text,
-  .nav a span:not(.icon) { display: none; }
+  .nav a span { display: none; }
   .nav-section {
     height: 1px;
     padding: 8px 0 0;
     overflow: hidden;
     opacity: .35;
   }
-  /* 修复：sidebar-footer 不能 display:none — 用户在手机上也得能登出 */
+  /* 移动端保留底部主题切换与退出登录按钮（仅保留图标） */
   .sidebar-footer { padding: 10px 6px; font-size: 0; }
   .sidebar-footer button { padding: 8px; min-width: 0; width: 100%; font-size: 12px; }
   .sidebar-footer button > svg { margin-right: 0 !important; }
-  /* logout 按钮的中文标签隐藏，只留 icon */
+  /* 隐藏 logout 按钮文字，仅保留居中的 SVG 图标 */
   .sidebar-footer .row { flex-direction: column; gap: 6px; }
   .sidebar-footer button[onclick*="doLogout"] {
     overflow: hidden; text-indent: -9999px; height: 32px; position: relative;
@@ -960,7 +924,6 @@ td code {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-indent: 0;
   }
   .nav a { padding: 14px 0; justify-content: center; border-left-width: 2px; }
-  .nav a .icon { font-size: 20px; }
   .nav a svg.i { width: 20px; height: 20px; }
   .main { padding: 14px 10px; }
   #content { max-width: none; }
@@ -973,8 +936,7 @@ td code {
   .dash-service-card .mini-toolbar { margin-left: 0; width: 100%; justify-content: flex-start; }
   .dash-hint { display: block; }
   .dual-wan-grid { grid-template-columns: 1fr; }
-  .stat { padding: 10px 12px; }
-  .stat { min-height: 96px; }
+  .stat { padding: 10px 12px; min-height: 96px; }
   .stat .value { font-size: 18px; }
   .card { padding: 12px 14px; }
   /* 表格在窄屏可横向滚动，避免内容被截 */
@@ -999,7 +961,7 @@ td code {
   .brand-mark { width: 28px; height: 28px; }
 }
 
-/* 可访问性：键盘 focus 必须可见（之前 outline:none 全清掉了，键盘用户没法找焦点）*/
+/* 可访问性：仅在键盘聚焦时显示焦点轮廓 */
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -1021,17 +983,7 @@ button:focus-visible, a:focus-visible {
   .tag.ok .dot, .tag.bad .dot, .tag.warn .dot { animation: none; }
 }
 
-/* 高对比度模式
-   R255: 本块初版只写 :root（特异性 0,1,0）— R76 引入手动主题后，
-   :root[data-theme="dark"|"light"]（0,2,0）与系统亮色的
-   :root:not(...):not(...)（0,3,0）按特异性恒压过它（媒体查询不参与
-   特异性）：高对比适配只在「无 data-theme + 系统暗色」一种主题态生效，
-   主题按钮点一下（system→dark，视觉同为暗色）适配即静默消失；亮色
-   两态则从未有过高对比值（原值是暗色调的，若真生效反而灾难）。
-   暗色值挂到两个暗色选择器上；亮色补一组同色系加深值，系统亮色态
-   用同选择器（0,3,0）+ 更后源序压过基础块。Chrome CDP 四主题态
-   ×2 对比度矩阵实证：more 下四态全部切换、no-preference 下与基础值
-   逐字节一致 */
+/* 高对比度模式：与基础主题选择器保持同级特异性（覆盖暗色、手动亮色与系统亮色） */
 @media (prefers-contrast: more) {
   :root,
   :root[data-theme="dark"] { --border: #555; --border-2: #777; --text-2: #d8d8d8; --text-3: #b0b0b0; }
@@ -1125,7 +1077,7 @@ button:focus-visible, a:focus-visible {
 .code-editor {
   width: 100%;
   min-height: 280px;
-  font-family: var(--mono);
+  font-family: ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Code", monospace;
   font-size: 12px;
   line-height: 1.5;
   background: var(--bg);
