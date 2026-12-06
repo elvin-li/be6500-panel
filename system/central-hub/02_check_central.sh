@@ -2,8 +2,7 @@
 # 2026-11-30 Tier 2 runc-aware central hub watchdog (replaces /etc/periodic/02_check_central.sh)
 
 [ "$1" != "5min" ] && exit 0
-_ft=""
-{ read -r _ft < /proc/xiaoqiang/ft_mode; } 2>/dev/null
+_ft=$(cat /proc/xiaoqiang/ft_mode 2>/dev/null)
 [ "$_ft" = "1" ] && exit 0
 _up=0
 { read -r _up _ < /proc/uptime; } 2>/dev/null

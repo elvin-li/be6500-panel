@@ -2044,7 +2044,7 @@ dashboard)
         W2_UP=$_WS_UP; W2_IP=$_WS_IP; W2_UPT=$_WS_UPT; W2_DEV=$_WS_DEV; W2_CFG=$_WS_CFG
         W1_UPTIME=$(fmt_uptime "${W1_UPT:-0}")
         W2_UPTIME=$(fmt_uptime "${W2_UPT:-0}")
-        read -r CONN < /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || CONN=0
+        CONN=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
         set -- $(wc -l 2>/dev/null < /tmp/dhcp.leases)
         DEV=${1:-0}
 
@@ -2436,7 +2436,7 @@ mwan3_conn_dist)
             set -- $COUNTS
             W1=$1; W2=$2
         fi
-        read -r TOTAL < /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || TOTAL=0
+        TOTAL=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
         OTHER=$((TOTAL - W1 - W2))
         [ "$OTHER" -lt 0 ] && OTHER=0
         printf '{"wan1":%d,"wan2":%d,"other":%d,"total":%d,"wan1_ip":"%s","wan2_ip":"%s"}' "$W1" "$W2" "$OTHER" "$TOTAL" "$W1_IP" "$W2_IP"
@@ -6002,8 +6002,8 @@ wizard_check)
 
     # 4. NAT 连接数
     CONN=0; MAX=65536
-    [ -r /proc/sys/net/netfilter/nf_conntrack_count ] && read -r CONN < /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null
-    [ -r /proc/sys/net/netfilter/nf_conntrack_max ]   && read -r MAX  < /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null
+    CONN=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+    MAX=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 65536)
     _is_num "$CONN" || CONN=0
     _is_num "$MAX"  || MAX=65536
     if [ "$CONN" -gt $((MAX * 80 / 100)) ]; then
